@@ -459,9 +459,9 @@ pub fn after_aa_row(aa_list: usize, aa_value: u32) {
 
 static LIST: OnceLock<usize> = OnceLock::new();
 // Short, plain-language help shown for the row (one line per option).
-static DESC_NEW: &[u8] = b"Auto: M (L at Ultra Performance).\nM: newest preset (2nd-gen transformer model), costs a little performance.\nL: newest preset, made for Ultra Performance.\nK: 1st-gen transformer model, faster.\nJ: like K, a little less ghosting, a little more flicker.";
-static DESC_OLD: &[u8] = b"Auto: K (recommended for RTX 20 / 30).\nK: 1st-gen transformer model.\nJ: like K, a little less ghosting, a little more flicker.\nM / L: newest presets, much slower on RTX 20 / 30 (no FP8).";
-static DESC_UNKNOWN: &[u8] = b"Auto: NVIDIA's default (graphics card not recognised).\nM / L: newest presets (L for Ultra Performance), for RTX 40 and newer.\nK: 1st-gen transformer model, recommended on RTX 20 / 30.\nJ: like K, a little less ghosting, a little more flicker.";
+static DESC_NEW: &[u8] = b"Auto: M (L at Ultra Performance).\nM: 2nd-gen transformer model, costs a little performance.\nL: 2nd-gen transformer model, made for Ultra Performance.\nK: 1st-gen transformer model, faster.\nJ: like K, a little less ghosting, a little more flicker.";
+static DESC_OLD: &[u8] = b"Auto: K (recommended for RTX 20 / 30).\nK: 1st-gen transformer model.\nJ: like K, a little less ghosting, a little more flicker.\nM / L: 2nd-gen transformer model, much slower on RTX 20 / 30 (no FP8).";
+static DESC_UNKNOWN: &[u8] = b"Auto: NVIDIA's default (graphics card not recognised).\nM / L: 2nd-gen transformer model (L for Ultra Performance), for RTX 40 and newer.\nK: 1st-gen transformer model, recommended on RTX 20 / 30.\nJ: like K, a little less ghosting, a little more flicker.";
 
 /// Our "DLSS Preset" list, drawn with the game's generic list widget; `src` = the row above
 /// (its flags/enabled tail is copied so our row looks and behaves the same).

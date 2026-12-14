@@ -74,8 +74,8 @@ Settings > Graphics:
       Auto - recommended: picks the preset for your card
                RTX 40 series and newer: M (L at Ultra Performance)
                RTX 20 / 30 series:      K
-      M    - newest preset (2nd-gen transformer model), costs a little performance
-      L    - newest preset, made for Ultra Performance
+      M    - 2nd-gen transformer model, costs a little performance
+      L    - 2nd-gen transformer model, made for Ultra Performance
       K    - 1st-gen transformer model, faster; best choice on RTX 20 / 30
       J    - like K, a little less ghosting, a little more flicker
     M and L are much slower on RTX 20 / 30 (these cards lack FP8 support).
