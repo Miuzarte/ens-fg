@@ -170,7 +170,13 @@ fn jump_owner(mut at: usize) -> Option<(HMODULE, std::path::PathBuf)> {
 }
 
 // ------------------------------------------------------------------ GetProcAddress for the A side
-unsafe extern "system" fn gpa_hook(m: HMODULE, name: *const u8) -> *mut c_void {
+/// What each patched module's GetProcAddress slot held before us (index: 0 the exe, 1 the tool).
+/// Another tool may already have hooked the slot (Kiln's assets service does, for the game's
+/// I/O ring lookups, and chains on itself): every lookup that is not one of our exports goes on
+/// to that previous function, so its hook keeps working.
+static NEXT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+unsafe extern "system" fn gpa_hook<const K: usize>(m: HMODULE, name: *const u8) -> *mut c_void {
     if m as usize == OUR_BASE.load(SeqCst) && name as usize > 0xffff {
         let hit = catch_unwind(|| {
             // SAFETY: GetProcAddress's contract: a NUL-terminated name.
@@ -181,34 +187,115 @@ unsafe extern "system" fn gpa_hook(m: HMODULE, name: *const u8) -> *mut c_void {
             return a as *mut c_void;
         }
     }
+    let next = NEXT[K].load(SeqCst);
+    if next != 0 {
+        // SAFETY: the slot's previous function (the real GetProcAddress or another tool's hook
+        // that has the same signature), same arguments.
+        return unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(HMODULE, *const u8) -> *mut c_void>(next)(m, name) };
+    }
     // SAFETY: the real function, same arguments.
     unsafe { GetProcAddress(m, name) }
 }
-
-/// Points every GetProcAddress slot of `base`'s import address table at gpa_hook.
-fn patch_iat(base: usize) -> usize {
-    let Some((size, rva, len)) = pe_dir(base, 12) else { return 0 };
-    if rva == 0 || len == 0 || rva + len > size {
-        return 0;
+fn hook_fn(k: usize) -> usize {
+    if k == 0 {
+        gpa_hook::<0> as *const () as usize
+    } else {
+        gpa_hook::<1> as *const () as usize
     }
-    let (k32, kb) = (K32_GPA.load(SeqCst), KB_GPA.load(SeqCst));
-    let hook = gpa_hook as *const () as usize;
-    let mut n = 0;
-    for at in (base + rva..base + rva + len).step_by(8) {
-        let Some(v) = rd::<usize>(at) else { continue };
-        if v == 0 || (v != k32 && v != kb) {
+}
+
+/// Writes `hook` into the 8-byte import slot `at`; the previous value, or None.
+fn swap_slot(at: usize, hook: usize) -> Option<usize> {
+    rd::<usize>(at)?;
+    let mut old = 0u32;
+    // SAFETY: one 8-byte, 8-aligned slot inside a module's import address table.
+    unsafe {
+        if VirtualProtect(at as *mut c_void, 8, 0x04, &mut old) == 0 {
+            return None;
+        }
+        let p = AtomicUsize::from_ptr(at as *mut usize).swap(hook, SeqCst);
+        VirtualProtect(at as *mut c_void, 8, old, &mut old);
+        Some(p)
+    }
+}
+
+/// The import slots of `base` that import GetProcAddress by name from kernel32 / kernelbase /
+/// an api-ms-win-core-libraryloader set, whatever they hold now.
+fn gpa_slots(base: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some((size, rva, len)) = pe_dir(base, 1) else { return out };
+    if rva == 0 || len < 20 || rva + len > size {
+        return out;
+    }
+    for d in 0..(len / 20).min(512) {
+        let desc = base + rva + d * 20;
+        let (Some(oft), Some(name), Some(ft)) = (rd::<u32>(desc), rd::<u32>(desc + 12), rd::<u32>(desc + 16)) else { break };
+        if name == 0 {
+            break;
+        }
+        let (oft, name, ft) = (oft as usize, name as usize, ft as usize);
+        if name >= size || ft == 0 || ft >= size {
             continue;
         }
-        let mut old = 0u32;
-        // SAFETY: one 8-byte, 8-aligned slot inside the module's import address table.
-        unsafe {
-            if VirtualProtect(at as *mut c_void, 8, 0x04, &mut old) == 0 {
+        let dll = crate::safe_cstr(base + name).map(|v| v.to_ascii_lowercase()).unwrap_or_default();
+        if !(dll == b"kernel32.dll" || dll == b"kernelbase.dll" || dll.starts_with(b"api-ms-win-core-libraryloader-")) {
+            continue;
+        }
+        let names = if oft != 0 && oft < size { oft } else { ft };
+        for j in 0..8192 {
+            let Some(thunk) = rd::<u64>(base + names + j * 8) else { break };
+            if thunk == 0 {
+                break;
+            }
+            if thunk & (1 << 63) != 0 || thunk as usize + 2 >= size {
                 continue;
             }
-            AtomicUsize::from_ptr(at as *mut usize).store(hook, SeqCst);
-            VirtualProtect(at as *mut c_void, 8, old, &mut old);
+            if crate::safe_cstr(base + thunk as usize + 2).as_deref() == Some(b"GetProcAddress".as_slice()) {
+                out.push(base + ft + j * 8);
+            }
         }
-        n += 1;
+    }
+    out
+}
+
+/// Points `base`'s GetProcAddress import slot(s) at gpa_hook::<k>, chaining on what was there.
+fn patch_iat(base: usize, k: usize) -> usize {
+    let hook = hook_fn(k);
+    let mut n = 0;
+    for at in gpa_slots(base) {
+        let Some(prev) = rd::<usize>(at) else { continue };
+        if prev == 0 || prev == hook_fn(0) || prev == hook_fn(1) {
+            continue;
+        }
+        // NEXT before the slot: a call that sees the hook always finds its successor
+        if NEXT[k].load(SeqCst) == 0 {
+            NEXT[k].store(prev, SeqCst);
+        } else if NEXT[k].load(SeqCst) != prev {
+            continue; // two slots with different hooks: leave the second alone
+        }
+        if swap_slot(at, hook).is_some() {
+            n += 1;
+        }
+    }
+    if n == 0 {
+        // no named import found: the slots that hold the real function (older behaviour)
+        let Some((size, rva, len)) = pe_dir(base, 12) else { return 0 };
+        if rva == 0 || len == 0 || rva + len > size {
+            return 0;
+        }
+        let (k32, kb) = (K32_GPA.load(SeqCst), KB_GPA.load(SeqCst));
+        for at in (base + rva..base + rva + len).step_by(8) {
+            let Some(v) = rd::<usize>(at) else { continue };
+            if v == 0 || (v != k32 && v != kb) {
+                continue;
+            }
+            if NEXT[k].load(SeqCst) == 0 {
+                NEXT[k].store(v, SeqCst);
+            }
+            if swap_slot(at, hook).is_some() {
+                n += 1;
+            }
+        }
     }
     n
 }
@@ -266,15 +353,29 @@ fn switch(test: bool) -> Result<bool, String> {
     KB_GPA.store(crate::proc(kb, "GetProcAddress"), SeqCst);
     // SAFETY: NULL = the exe.
     let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-    let n_exe = patch_iat(exe);
+    let n_exe = patch_iat(exe, 0);
     if n_exe == 0 && !test {
         return Err("the game's GetProcAddress import was not found".into());
     }
     let n_tool = match &tool {
-        Some((m, _)) if *m as usize != exe && *m as usize != me => patch_iat(*m as usize),
+        Some((m, _)) if *m as usize != exe && *m as usize != me => patch_iat(*m as usize, 1),
         _ => 0,
     };
-    log(&format!("COEXIST: GetProcAddress hooked in the game ({n_exe} slot(s)) and the tool ({n_tool} slot(s)): both keep the hooked exports"));
+    let owner = |k: usize| {
+        let v = NEXT[k].load(SeqCst);
+        if v == 0 {
+            "-".to_string()
+        } else if v == K32_GPA.load(SeqCst) || v == KB_GPA.load(SeqCst) {
+            "the real one".to_string()
+        } else {
+            module_of(v).map(|(_, p)| p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_else(|| format!("{v:#x}"))
+        }
+    };
+    log(&format!(
+        "COEXIST: GetProcAddress hooked in the game ({n_exe} slot(s), chained on {}) and the tool ({n_tool} slot(s), chained on {}): both keep the hooked exports",
+        owner(0),
+        owner(1)
+    ));
     // the routed forwarders: the tool calls these on the game's behalf
     for (name, f) in routed_list() {
         if let Some(k) = exports::NAMES.iter().position(|x| *x == name) {
@@ -415,16 +516,61 @@ pub fn selftest() -> bool {
         let ev = idx(c"vkEnumerateInstanceVersion");
         // SAFETY: own module, NUL-terminated names.
         let (b_ev, b_gi) = unsafe { (GetProcAddress(me, c"vkEnumerateInstanceVersion".as_ptr() as *const u8) as usize, GetProcAddress(me, c"vkGetInstanceProcAddr".as_ptr() as *const u8) as usize) };
-        let a_gi = unsafe { gpa_hook(me, c"vkGetInstanceProcAddr".as_ptr() as *const u8) } as usize;
+        let a_gi = unsafe { gpa_hook::<0>(me, c"vkGetInstanceProcAddr".as_ptr() as *const u8) } as usize;
         let b_ok = b_ev == exports::b_stub(ev) && b_gi == crate::b_gipa as *const () as usize;
         let a_ok = a_gi == vkGetInstanceProcAddr as *const () as usize;
+        let chain_ok = selftest_chain(me as usize);
         let mut v = 0u32;
         let rc = call!(b_ev, fn(*mut u32) -> i32, &mut v);
         // SAFETY: b_gipa with a global command name.
         let via_b = unsafe { crate::b_gipa(0, c"vkEnumerateInstanceVersion".as_ptr()) };
         let routed_ok = routed(idx(c"vkQueuePresentKHR")) && !routed(ev);
         log(&format!("SELFTEST coexist: export table switched b_ok={b_ok} a_ok={a_ok} internal stub rc={rc} version={}.{}.{} b_gipa={via_b:#x} routed_ok={routed_ok}", v >> 22, (v >> 12) & 0x3ff, v & 0xfff));
-        b_ok && a_ok && rc == 0 && v != 0 && via_b != 0 && routed_ok
+        b_ok && a_ok && chain_ok && rc == 0 && v != 0 && via_b != 0 && routed_ok
     });
     r.unwrap_or(false)
+}
+
+static FAKE_NEXT: AtomicUsize = AtomicUsize::new(0);
+static FAKE_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// Stands in for another tool's GetProcAddress import hook (Kiln's assets service).
+unsafe extern "system" fn fake_gpa(m: HMODULE, name: *const u8) -> *mut c_void {
+    FAKE_CALLS.fetch_add(1, SeqCst);
+    // SAFETY: the slot's previous function, same arguments.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(HMODULE, *const u8) -> *mut c_void>(FAKE_NEXT.load(SeqCst))(m, name) }
+}
+/// Our own DLL imports GetProcAddress too: hook its slot like Kiln hooks the game's, patch over
+/// it, check both lookups, put everything back.
+fn selftest_chain(me: usize) -> bool {
+    let slots = gpa_slots(me);
+    let Some(&slot) = slots.first() else {
+        log("SELFTEST coexist: chain: no GetProcAddress import slot found in our own DLL");
+        return false;
+    };
+    let Some(real) = swap_slot(slot, fake_gpa as *const () as usize) else { return false };
+    FAKE_NEXT.store(real, SeqCst);
+    NEXT[1].store(0, SeqCst);
+    let n = patch_iat(me, 1);
+    let now = rd::<usize>(slot).unwrap_or(0);
+    let f = |m: HMODULE, s: &CStr| -> usize {
+        // SAFETY: the slot holds gpa_hook::<1> (checked below before use).
+        unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(HMODULE, *const u8) -> *mut c_void>(now)(m, s.as_ptr() as *const u8) as usize }
+    };
+    let ok = if now == hook_fn(1) && NEXT[1].load(SeqCst) == fake_gpa as *const () as usize {
+        // SAFETY: plain module lookup.
+        let k32 = unsafe { GetModuleHandleW(crate::wide(std::path::Path::new("kernel32.dll")).as_ptr()) };
+        let before = FAKE_CALLS.load(SeqCst);
+        let ours = f(me as HMODULE, c"vkGetInstanceProcAddr");
+        let mid = FAKE_CALLS.load(SeqCst);
+        let other = f(k32, c"Sleep");
+        let after = FAKE_CALLS.load(SeqCst);
+        ours == vkGetInstanceProcAddr as *const () as usize && mid == before && other == crate::proc(k32, "Sleep") && other != 0 && after == mid + 1
+    } else {
+        false
+    };
+    // put the slot back
+    swap_slot(slot, real);
+    NEXT[1].store(0, SeqCst);
+    log(&format!("SELFTEST coexist: GetProcAddress chain over a foreign hook: slots={} patched={n} ok={ok}", slots.len()));
+    ok
 }
