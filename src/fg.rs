@@ -865,7 +865,9 @@ fn pre_present() {
             fr.resume_wait -= 1;
         }
         let want = effective_frames();
-        let ready = fr.eval_streak >= 3 && fr.resume_wait == 0 && fr.tags_set > 0;
+        // never while the FidelityFX swap-chain is still the game's (switching FSR -> DLSS):
+        // Streamline does not present it, and the re-create right after switches DLSS-G off again
+        let ready = fr.eval_streak >= 3 && fr.resume_wait == 0 && fr.tags_set > 0 && !fsr::active();
         let should = if ready { want } else { 0 };
         // FSR FG: same gating (inputs every frame, not right after a swap-chain re-creation)
         fsr::set_generate(effective_backend() == 2 && fsr::active() && fr.eval_streak >= 3 && fr.resume_wait == 0);

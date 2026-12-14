@@ -23,6 +23,9 @@ checklists).
   resize), instead of letting Streamline read past its edge.
 - A thread waiting for the frame lock while the game shut Streamline down could still call into
   Streamline afterwards.
+- Switching from FSR FG to DLSS FG turned DLSS-G on for one frame while the FidelityFX
+  swap-chain was still in use (Streamline warned about a repeated options call). DLSS-G now
+  waits for its own swap-chain.
 
 ## [1.1.4] - 2026-12-14
 
