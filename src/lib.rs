@@ -38,6 +38,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+mod coexist;
 mod dlss;
 mod exports;
 mod fg;
@@ -203,9 +204,18 @@ thread_local! {
 
 fn dirs() -> &'static (PathBuf, PathBuf) {
     DIRS.get_or_init(|| {
+        // the mod folder sits next to this DLL: in the game folder, or in Kiln's library when
+        // Kiln loads us (native.json); the game folder is the exe's
         let me = module_of(dirs as *const () as usize).map(|(_, p)| p).unwrap_or_default();
-        let game = me.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-        let fg = game.join(MOD_DIR);
+        let here = me.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        let fg = here.join(MOD_DIR);
+        let game = {
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: NULL = the exe; buffer valid for its length.
+            let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            let exe = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n.min(buf.len())]));
+            exe.parent().filter(|_| n > 0 && n < buf.len()).map(Path::to_path_buf).unwrap_or_else(|| here.clone())
+        };
         // never create the folder: if the user deleted it, the mod is uninstalled
         if let Ok(mut g) = LOG.lock() {
             if g.is_none() && fg.is_dir() {
@@ -492,6 +502,19 @@ fn state() -> &'static State {
                 return State { sl_gipa: 0, sl_gdpa: 0 };
             }
             sync_game_ngx_dlls(game, fg);
+            // another tool (Kiln's overlay) hooked our exports: set up coexist mode BEFORE
+            // Streamline resolves anything through us (coexist.rs); if that fails, stay out
+            match catch_unwind(coexist::prepare) {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    log(&format!("COEXIST: {e} -> pass-through to system Vulkan this session (frame generation off; with Kiln, setting \"ui\": {{\"overlay\": \"off\"}} in kiln\\kiln.json avoids the hook)"));
+                    return State { sl_gipa: 0, sl_gdpa: 0 };
+                }
+                Err(_) => {
+                    log("COEXIST: PANIC while switching -> pass-through");
+                    return State { sl_gipa: 0, sl_gdpa: 0 };
+                }
+            }
             match init_streamline(fg, &cfg) {
                 Ok(st) => {
                     let _ = std::fs::write(&sentinel, b"Streamline active; removed 15 s after the game created its Vulkan device\r\n");
@@ -585,15 +608,49 @@ fn caller_is_game(ret: usize) -> bool {
     matches!(module_of(ret), Some((m, _)) if m == exe)
 }
 
+/// Is this call one the game makes (directly, or through a tool that hooked our exports, see
+/// coexist.rs)? Checked before anything else touches state(): DEPTH first.
+fn game_side(ret: usize) -> bool {
+    DEPTH.with(|d| d.get()) == 0 && (caller_is_game(ret) || coexist::game_side_caller(ret))
+}
+
 unsafe extern "system" fn gipa_impl(instance: usize, name: *const c_char, ret: usize) -> Pfn {
-    let to_sl = catch_unwind(|| DEPTH.with(|d| d.get()) == 0 && caller_is_game(ret) && state().sl_gipa != 0).unwrap_or(false);
+    let to_sl = catch_unwind(|| game_side(ret) && state().sl_gipa != 0).unwrap_or(false);
     if !to_sl {
+        return unsafe { b_gipa(instance, name) };
+    }
+    unsafe { game_gipa(instance, name) }
+}
+
+/// The real loader's vkGetInstanceProcAddr for everyone but the game (Streamline, NGX,
+/// FidelityFX, tools). Our internal entry once coexist mode points the export table here.
+pub(crate) unsafe extern "system" fn b_gipa(instance: usize, name: *const c_char) -> Pfn {
+    catch_unwind(|| {
         let r = sys_gipa(instance, name);
         // Streamline / FidelityFX resolving through us: real swap-chain book-keeping (fg/realsc.rs).
         // Only a flag read here: this path runs while state() is still being initialised (slInit).
-        return if fg::SL_MODULE.load(std::sync::atomic::Ordering::SeqCst) != 0 { fg::realsc::wrap_lookup(name, r, true) } else { r };
+        if fg::SL_MODULE.load(std::sync::atomic::Ordering::SeqCst) != 0 { fg::realsc::wrap_lookup(name, r, true) } else { r }
+    })
+    .unwrap_or(0)
+}
+pub(crate) unsafe extern "system" fn b_gdpa(device: usize, name: *const c_char) -> Pfn {
+    catch_unwind(|| {
+        let r = sys_gdpa(device, name);
+        if fg::SL_MODULE.load(std::sync::atomic::Ordering::SeqCst) != 0 { fg::realsc::wrap_lookup(name, r, false) } else { r }
+    })
+    .unwrap_or(0)
+}
+
+/// What the game gets for `name` from vkGetInstanceProcAddr: Streamline's function (or our
+/// wrapper of it). Only after state() reported Streamline active.
+pub(crate) unsafe fn game_gipa(instance: usize, name: *const c_char) -> Pfn {
+    if instance != 0 {
+        coexist::note_instance(instance);
     }
     let sl = state().sl_gipa;
+    if sl == 0 {
+        return unsafe { b_gipa(instance, name) };
+    }
     let r = DEPTH.with(|d| {
         d.set(d.get() + 1);
         // SAFETY: Streamline's exported vkGetInstanceProcAddr, Vulkan calling convention.
@@ -656,6 +713,9 @@ pub(crate) fn guard_clean_exit() {
     }
 }
 static SL_CREATE_DEVICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn sl_create_device_known() -> bool {
+    SL_CREATE_DEVICE.load(std::sync::atomic::Ordering::SeqCst) != 0
+}
 type FnCreateDevice = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut usize) -> i32;
 
 fn stabilize_extension_names(ci: usize) {
@@ -758,12 +818,19 @@ unsafe fn create_device_inner(pd: usize, ci: *const c_void, alloc: *const c_void
 }
 
 unsafe extern "system" fn gdpa_impl(device: usize, name: *const c_char, ret: usize) -> Pfn {
-    let to_sl = catch_unwind(|| DEPTH.with(|d| d.get()) == 0 && caller_is_game(ret) && state().sl_gdpa != 0).unwrap_or(false);
+    let to_sl = catch_unwind(|| game_side(ret) && state().sl_gdpa != 0).unwrap_or(false);
     if !to_sl {
-        let r = sys_gdpa(device, name);
-        return if fg::SL_MODULE.load(std::sync::atomic::Ordering::SeqCst) != 0 { fg::realsc::wrap_lookup(name, r, false) } else { r };
+        return unsafe { b_gdpa(device, name) };
     }
+    unsafe { game_gdpa(device, name) }
+}
+
+/// What the game gets for `name` from vkGetDeviceProcAddr (see game_gipa).
+pub(crate) unsafe fn game_gdpa(device: usize, name: *const c_char) -> Pfn {
     let sl = state().sl_gdpa;
+    if sl == 0 || device == 0 {
+        return unsafe { b_gdpa(device, name) };
+    }
     let r = DEPTH.with(|d| {
         d.set(d.get() + 1);
         // SAFETY: Streamline's exported vkGetDeviceProcAddr.
@@ -799,6 +866,25 @@ extern "C" fn resolve_forward(i: u32) -> Pfn {
     .unwrap_or(0)
 }
 
+/// The internal stubs' resolver (exports.rs ens_b_*): same target as resolve_forward, own slot.
+#[no_mangle]
+extern "C" fn resolve_forward_b(i: u32) -> Pfn {
+    catch_unwind(|| {
+        let i = i as usize;
+        let (Some(name), Some(s)) = (exports::NAMES.get(i), sys()) else { return 0 };
+        // SAFETY: valid module handle, NUL-terminated name.
+        let f = unsafe { GetProcAddress(s.module, name.as_ptr() as *const u8) } as usize;
+        if f != 0 {
+            // a wrapper set_export stored meanwhile wins
+            let _ = exports::SLOTS_B[i].compare_exchange(0, f, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire);
+            return exports::SLOTS_B[i].load(std::sync::atomic::Ordering::Acquire);
+        }
+        log(&format!("forward {} -> not in system loader", name.to_string_lossy()));
+        0
+    })
+    .unwrap_or(0)
+}
+
 /// The real System32 function behind one of our forwarded loader exports (0 = none).
 pub fn export_real(name: &std::ffi::CStr) -> usize {
     catch_unwind(|| {
@@ -818,7 +904,12 @@ pub fn export_real(name: &std::ffi::CStr) -> usize {
 pub fn set_export(name: &std::ffi::CStr, wrapper: usize) -> bool {
     catch_unwind(|| match exports::NAMES.iter().position(|n| *n == name) {
         Some(i) if wrapper != 0 => {
-            exports::SLOTS[i].store(wrapper, std::sync::atomic::Ordering::Release);
+            // both copies: the exported stubs and the internal ones; in coexist mode the exported
+            // forwarders the game side owns keep their routing (FidelityFX uses the internal ones)
+            if !(coexist::flipped() && coexist::routed(i)) {
+                exports::SLOTS[i].store(wrapper, std::sync::atomic::Ordering::Release);
+            }
+            exports::SLOTS_B[i].store(wrapper, std::sync::atomic::Ordering::Release);
             true
         }
         _ => false,
@@ -864,7 +955,9 @@ pub extern "C" fn ens_fg_selftest() -> i32 {
         let untouched = arr2[1] == 0x10;
         log(&format!("SELFTEST createDevice names: moved={moved} names_ok={ok_names} bad_ptr_untouched={untouched}"));
         let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest();
-        if p != 0 && rc == 0 && moved && ok_names && untouched && fg_ok { 0 } else { 1 }
+        // last: switches this process's export table for good
+        let co_ok = coexist::selftest();
+        if p != 0 && rc == 0 && moved && ok_names && untouched && fg_ok && co_ok { 0 } else { 1 }
     });
     r.unwrap_or(2)
 }

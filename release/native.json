@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "id": "enshrouded-frame-gen",
+  "name": "EnshroudedFrameGen",
+  "version": "@VERSION@",
+  "description": "Frame generation (DLSS FG 2x-6x, FSR FG 2x), DLSS model selection and an FPS overlay. Settings > Graphics.",
+  "license": "MIT",
+  "url": "https://github.com/david-dorner/ens-fg",
+  "side": "client",
+  "clients": "none",
+  "dlls": ["vulkan-1.dll"],
+  "phase": "early",
+  "init": null,
+  "updates": {
+    "provider": "github",
+    "repository": "david-dorner/ens-fg",
+    "tagPattern": "v{version}",
+    "asset": "EnshroudedFrameGen-{version}-kiln.zip"
+  }
+}

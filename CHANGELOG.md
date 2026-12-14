@@ -4,6 +4,28 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.2.0] - 2026-12-14
+
+Kiln support.
+
+### Added
+- Works next to Kiln (the mod framework and launcher for Enshrouded) with Kiln's in-game
+  overlay on: Kiln's menu and Kiln HUD mods are drawn, and frame generation works as without
+  Kiln. Before, Kiln's overlay hooked this mod's Vulkan entry points and frame generation (and
+  its menu rows) silently stayed off. When the mod finds its entry points hooked by another
+  tool, it now gives NVIDIA Streamline, NGX and AMD FidelityFX separate entry points that lead
+  straight to Windows' Vulkan loader, and keeps the hooked ones for the game, so the tool
+  sits in front of frame generation. If that cannot be set up, the mod stays off for the
+  session and ens-fg.log says why.
+- A second release zip, EnshroudedFrameGen-<version>-kiln.zip, for the Kiln launcher (drop it
+  onto the launcher). It carries a native.json, so Kiln loads the mod itself, lists it as one
+  mod, can switch it per profile and checks GitHub for new versions. The mod finds its files
+  next to its own DLL, so it also runs from Kiln's library.
+
+### Changed
+- The release has two zips: the usual one for the game folder and the Kiln one. Use one of
+  the two.
+
 ## [1.1.5] - 2026-12-14
 
 DLSS FG fixes (from a review against NVIDIA's Streamline DLSS-G programming guide and

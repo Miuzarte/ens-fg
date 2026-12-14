@@ -1,4 +1,5 @@
-# Builds the release DLL and writes dist\EnshroudedFrameGen-<version>.zip, laid out like the
+# Builds the release DLL and writes dist\EnshroudedFrameGen-<version>.zip (and -kiln.zip, the same
+# files plus native.json for the Kiln launcher), laid out like the
 # game folder (missing NVIDIA / AMD DLLs are downloaded first by tools\fetch-third-party.ps1):
 #   vulkan-1.dll                       (next to enshrouded.exe)
 #   Mods\EnshroudedFrameGen\           NVIDIA + AMD DLLs (verified against third_party\SHA256SUMS),
@@ -30,21 +31,33 @@ try {
     }
     Copy-Item (Join-Path $tp "licenses\*") (Join-Path $mod "licenses")
     Copy-Item (Join-Path $root "release\README.txt") (Join-Path $mod "README.txt")
-    $zip = Join-Path $dist "$name.zip"
-    if (Test-Path $zip) { Remove-Item $zip -Force }
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     # contents at the zip root (extract straight into the game folder); entry names with "/"
     # (Windows PowerShell's CreateFromDirectory writes "\", which some unzip tools mishandle)
-    $fs = [System.IO.File]::Open($zip, [System.IO.FileMode]::CreateNew)
-    $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
-    try {
-        $base = (Resolve-Path $stage).Path.TrimEnd('\') + '\'
-        foreach ($f in Get-ChildItem $stage -Recurse -File) {
-            $entry = $f.FullName.Substring($base.Length).Replace('\', '/')
-            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($za, $f.FullName, $entry, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
-        }
-    } finally { $za.Dispose(); $fs.Dispose() }
-    $h = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
-    Write-Host "Package: $zip"
-    Write-Host "SHA-256: $h"
+    function Write-Zip([string]$from, [string]$zip, [hashtable]$extra) {
+        if (Test-Path $zip) { Remove-Item $zip -Force }
+        $fs = [System.IO.File]::Open($zip, [System.IO.FileMode]::CreateNew)
+        $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $base = (Resolve-Path $from).Path.TrimEnd('\') + '\'
+            foreach ($f in Get-ChildItem $from -Recurse -File) {
+                $entry = $f.FullName.Substring($base.Length).Replace('\', '/')
+                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($za, $f.FullName, $entry, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+            foreach ($k in $extra.Keys) {
+                $e = $za.CreateEntry($k, [System.IO.Compression.CompressionLevel]::Optimal)
+                $w = New-Object System.IO.StreamWriter($e.Open(), (New-Object System.Text.UTF8Encoding($false)))
+                try { $w.Write($extra[$k]) } finally { $w.Dispose() }
+            }
+        } finally { $za.Dispose(); $fs.Dispose() }
+        $h = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+        Write-Host "Package: $zip"
+        Write-Host "SHA-256: $h"
+    }
+    # manual install: extract into the game folder
+    Write-Zip $stage (Join-Path $dist "$name.zip") @{}
+    # Kiln: the same files plus native.json at the root (one native mod, loaded by Kiln before
+    # the game loads Vulkan; https://github.com/frostdev-ops/kiln docs/kiln/native-mods.md)
+    $native = (Get-Content (Join-Path $root "release\native.json") -Raw).Replace('@VERSION@', $ver)
+    Write-Zip $stage (Join-Path $dist "$name-kiln.zip") @{ 'native.json' = $native }
 } finally { Pop-Location }

@@ -88,8 +88,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          # the manual-install zip and the Kiln zip (EnshroudedFrameGen-<ver>-kiln.zip, native.json at its root)
+          $zip = Get-ChildItem dist/*.zip | Where-Object { $_.Name -notlike '*-kiln.zip' } | Select-Object -First 1
+          $kiln = Get-ChildItem dist/*-kiln.zip | Select-Object -First 1
+          if (-not $zip -or -not $kiln) { throw "expected both zips in dist/" }
           $hash = (Get-FileHash -Algorithm SHA256 $zip.FullName).Hash.ToLowerInvariant()
+          $khash = (Get-FileHash -Algorithm SHA256 $kiln.FullName).Hash.ToLowerInvariant()
           $changes = Get-Content release-notes.md -Raw
           $notes = @"
           ## Changes
@@ -98,8 +102,11 @@ jobs:
 
           ## Install
 
-          Extract the zip into the Enshrouded game folder (the folder with enshrouded.exe). See README.txt inside the zip.
+          - **Manual:** extract $($zip.Name) into the Enshrouded game folder (the folder with enshrouded.exe). See README.txt inside the zip.
+          - **Kiln:** drop $($kiln.Name) onto the Kiln launcher. Use only one of the two.
 
           SHA-256 of $($zip.Name): ``$hash``
+
+          SHA-256 of $($kiln.Name): ``$khash``
           "@
-          gh release create "${{ github.ref_name }}" $zip.FullName --title "EnshroudedFrameGen ${{ github.ref_name }}" --notes $notes
+          gh release create "${{ github.ref_name }}" $zip.FullName $kiln.FullName --title "EnshroudedFrameGen ${{ github.ref_name }}" --notes $notes

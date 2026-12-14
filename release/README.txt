@@ -1,4 +1,4 @@
-EnshroudedFrameGen 1.1.5
+EnshroudedFrameGen 1.2.0
 ========================
 https://github.com/david-dorner/ens-fg
 
@@ -38,6 +38,19 @@ Install
 
 No game file is changed. DLSS (version 310.9.16) is loaded from the mod folder; if the
 game itself ever ships a newer DLSS, the newer one is used.
+
+Install with Kiln
+-----------------
+If you manage your mods with the Kiln launcher, use EnshroudedFrameGen-<version>-kiln.zip
+(from the same release) instead of the steps above: drop it onto the Kiln launcher. Kiln
+then loads the mod for you and can switch it on and off per profile; nothing goes into the
+game folder. Settings and logs are in the mod's Mods\EnshroudedFrameGen folder inside
+Kiln's library.
+Use only one way: either the Kiln zip, or the files in the game folder, not both.
+
+Kiln's in-game menu (Insert) and Kiln HUD mods keep working next to frame generation, in
+both cases. Kiln's own "DLSS preset" setting overrides this mod's DLSS Model row: leave one
+of the two at its default.
 
 
 Use
@@ -93,6 +106,7 @@ comment above it. The menu and hotkeys write to it. Useful ones:
 Uninstall
 ---------
 Delete the folder Mods\EnshroudedFrameGen and vulkan-1.dll next to enshrouded.exe.
+With Kiln: remove the mod in the Kiln launcher.
 (Without the folder the leftover vulkan-1.dll only passes everything on to Windows'
 Vulkan loader and writes nothing.)
 
