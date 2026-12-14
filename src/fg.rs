@@ -1123,6 +1123,16 @@ unsafe extern "system" fn w_destroy_device(dev: usize, alloc: *const c_void) {
     }
     let _ = catch_unwind(|| fsr::flush_retired("the game destroys its device"));
     let _ = catch_unwind(|| shutdown_streamline(dev));
+    // handle values of this device are meaningless from now on (and may come back on a new one)
+    let _ = catch_unwind(|| {
+        if let Ok(mut g) = LIVE_SC.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = DEAD.lock() {
+            g.clear();
+        }
+        realsc::forget_device(dev);
+    });
     // SAFETY: Streamline's vkDestroyDevice, original arguments.
     unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void)>(orig(W_DESTROY_DEVICE))(dev, alloc) }
 }
@@ -1132,7 +1142,10 @@ unsafe extern "system" fn w_present(queue: usize, info: *const c_void) -> i32 {
     let _ = catch_unwind(|| fsr::note_present_queue(queue));
     // VkPresentInfoKHR: swapchainCount @0x20, pSwapchains @0x28
     let sc = safe_read_u64(info as usize + 0x28).and_then(|p| safe_read_u64(p as usize)).unwrap_or(0);
-    let r = if catch_unwind(|| fsr::owns(sc)).unwrap_or(false) {
+    let r = if is_dead(sc) {
+        note_dead_use("vkQueuePresentKHR", sc);
+        VK_ERROR_OUT_OF_DATE_KHR
+    } else if catch_unwind(|| fsr::owns(sc)).unwrap_or(false) {
         // a FidelityFX swap-chain must never reach Streamline / the driver
         match catch_unwind(|| fsr::present(queue, info, sc)) {
             Ok(Some(r)) => r,
@@ -1163,6 +1176,48 @@ fn dead_take(sc: u64) -> bool {
         None => false,
     }
 }
+/// `sc` is a swap-chain we destroyed for the game (it must never reach Streamline / the driver).
+fn is_dead(sc: u64) -> bool {
+    sc != 0 && DEAD.lock().map(|g| g.contains(&sc)).unwrap_or(false)
+}
+/// A new swap-chain got this handle value (drivers reuse them): an older DEAD entry with the
+/// same value would make the game's later destroy of the NEW one a no-op (window stays busy).
+fn dead_forget(h: u64) {
+    if let Ok(mut g) = DEAD.lock() {
+        let n = g.len();
+        g.retain(|&x| x != h);
+        if g.len() != n {
+            log(&format!("FG: new swap-chain {h:#x} reuses the handle value of one we destroyed earlier: tracking reset"));
+        }
+    }
+}
+/// The game used a swap-chain we already destroyed: answered without reaching the driver.
+fn note_dead_use(what: &str, sc: u64) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Relaxed);
+    if n < 10 || n % 1000 == 0 {
+        log(&format!("FG: the game called {what} on swap-chain {sc:#x}, which was already destroyed -> VK_ERROR_OUT_OF_DATE_KHR (call #{})", n + 1));
+    }
+}
+
+/// Streamline's vkDestroySwapchainKHR. Skipped (false) if it is not known yet, or if the real
+/// swap-chain under `h` is already gone (a second destroy would reach the driver).
+fn sl_destroy_sc(dev: usize, h: u64, alloc: *const c_void) -> bool {
+    let f = orig(W_DESTROY_SWAPCHAIN);
+    if f == 0 || h == 0 {
+        return false;
+    }
+    if realsc::real_destroyed(h) {
+        log(&format!("FG: swap-chain {h:#x}: its real swap-chain is already destroyed -> not destroyed again"));
+        return false;
+    }
+    type FD = unsafe extern "system" fn(usize, u64, *const c_void);
+    // SAFETY: Streamline's vkDestroySwapchainKHR (non-zero) on a swap-chain created on `dev`
+    // whose real swap-chain has not been destroyed yet; callers ensure nobody presents to it.
+    unsafe { std::mem::transmute::<usize, FD>(f)(dev, h, alloc) };
+    true
+}
+
 /// acquires to wait before asking the game for another swap-chain re-creation
 static SWITCH_COOLDOWN: AtomicU32 = AtomicU32::new(0);
 
@@ -1184,6 +1239,10 @@ fn switch_wanted() -> bool {
 }
 
 unsafe extern "system" fn w_acquire(dev: usize, sc: u64, timeout: u64, sem: u64, fence: u64, idx: *mut u32) -> i32 {
+    if is_dead(sc) {
+        note_dead_use("vkAcquireNextImageKHR", sc);
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
     let r = if fsr::owns(sc) {
         catch_unwind(|| fsr::acquire(dev, sc, timeout, sem, fence, idx)).ok().flatten().unwrap_or(VK_ERROR_OUT_OF_DATE_KHR)
     } else {
@@ -1200,6 +1259,10 @@ unsafe extern "system" fn w_acquire(dev: usize, sc: u64, timeout: u64, sem: u64,
 }
 
 unsafe extern "system" fn w_get_images(dev: usize, sc: u64, count: *mut u32, images: *mut u64) -> i32 {
+    if is_dead(sc) {
+        note_dead_use("vkGetSwapchainImagesKHR", sc);
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
     if fsr::owns(sc) {
         return catch_unwind(|| fsr::get_images(dev, sc, count, images)).ok().flatten().unwrap_or(VK_ERROR_OUT_OF_DATE_KHR);
     }
@@ -1228,15 +1291,15 @@ fn live_remove(sc: u64) {
 fn destroy_leftovers(dev: usize, alloc: *const c_void, why: &str) {
     let left = LIVE_SC.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
     for h in left {
-        type FD = unsafe extern "system" fn(usize, u64, *const c_void);
-        // SAFETY: Streamline's vkDestroySwapchainKHR on a swap-chain the game created and no
-        // longer presents to (it is re-creating its swap-chain; GPU idle). Streamline's own state
-        // only refers to the current swap-chain, which was destroyed before.
-        unsafe { std::mem::transmute::<usize, FD>(orig(W_DESTROY_SWAPCHAIN))(dev, h, alloc) };
+        // a swap-chain the game created and no longer presents to (it is re-creating its
+        // swap-chain; GPU idle). Streamline's own state only refers to the current swap-chain.
+        let done = sl_destroy_sc(dev, h, alloc);
         if let Ok(mut g) = DEAD.lock() {
             g.push(h);
         }
-        log(&format!("FG: destroyed the leftover swap-chain {h:#x} ({why})"));
+        if done {
+            log(&format!("FG: destroyed the leftover swap-chain {h:#x} ({why})"));
+        }
     }
 }
 
@@ -1302,11 +1365,11 @@ fn take_deferred() -> Option<Deferred> {
 }
 
 fn destroy_now(d: &Deferred, why: &str) {
-    type F = unsafe extern "system" fn(usize, u64, *const c_void);
-    // SAFETY: Streamline's vkDestroySwapchainKHR on the swap-chain the game itself asked to destroy
-    // (it no longer uses it), on the device and with the allocator the game passed then.
-    unsafe { std::mem::transmute::<usize, F>(orig(W_DESTROY_SWAPCHAIN))(d.dev, d.sc, d.alloc as *const c_void) };
-    log(&format!("FG: swap-chain {:#x} destroyed now ({why})", d.sc));
+    // the swap-chain the game itself asked to destroy (it no longer uses it), on the device and
+    // with the allocator the game passed then
+    if sl_destroy_sc(d.dev, d.sc, d.alloc as *const c_void) {
+        log(&format!("FG: swap-chain {:#x} destroyed now ({why})", d.sc));
+    }
 }
 
 /// Destroys a held-back swap-chain, if any.
@@ -1333,13 +1396,15 @@ unsafe extern "system" fn w_destroy_swapchain(dev: usize, sc: u64, alloc: *const
             log(&format!("FG: the game destroys swap-chain {sc:#x}"));
         }
     }
-    if sc != 0 && catch_unwind(|| dead_take(sc)).unwrap_or(false) {
-        log(&format!("FG: swap-chain {sc:#x} was already destroyed when switching backends"));
-        return;
-    }
+    // ours first: a DEAD entry with the same (reused) handle value must not swallow it
     if fsr::owns(sc) {
+        let _ = catch_unwind(|| dead_take(sc));
         // its real swap-chain keeps the window until the game's next swap-chain takes it over
         fsr::teardown_keep_window(dev, "the game destroyed its swap-chain");
+        return;
+    }
+    if sc != 0 && catch_unwind(|| dead_take(sc)).unwrap_or(false) {
+        log(&format!("FG: swap-chain {sc:#x} was already destroyed when switching backends"));
         return;
     }
     if sc != 0 && orig(W_CREATE_SWAPCHAIN) != 0 {
@@ -1562,6 +1627,13 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             added_dst = true;
             ci_used = copy.as_ptr() as *const c_void;
         }
+        // an oldSwapchain we already destroyed for the game must not reach Streamline / the driver
+        let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+        if is_dead(old) {
+            bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
+            ci_used = copy.as_ptr() as *const c_void;
+            log(&format!("FG: the game names {old:#x} as oldSwapchain, which was already destroyed -> left out"));
+        }
         if catch_unwind(fg_selected).unwrap_or(false) {
             let pm = u32::from_le_bytes(bytes[0x58..0x5c].try_into().unwrap_or_default());
             if pm != 0 {
@@ -1592,6 +1664,11 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                 if want_ffx { "FidelityFX" } else { "Streamline" },
                 realsc::pnext_types(u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()))
             ));
+            // FidelityFX's own threads still submit and present until it is torn down: stop them
+            // before waiting for the device (vkDeviceWaitIdle needs every queue left alone)
+            if old_ffx {
+                fsr::teardown_keep_window(dev, "the game re-creates its swap-chain");
+            }
             if let Some(v) = gpu::Vk::get() {
                 gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
             }
@@ -1599,9 +1676,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             // one it destroyed just before (held back, see "deferred destroy")
             let mut holder: Option<Deferred> = None;
             if old != 0 {
-                if old_ffx {
-                    fsr::teardown_keep_window(dev, "the game re-creates its swap-chain");
-                } else {
+                if !old_ffx {
                     holder = Some(Deferred { sc: old, dev, alloc: alloc as usize });
                 }
                 if let Ok(mut g) = DEAD.lock() {
@@ -1676,6 +1751,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                     }
                 }
                 if let Some(h) = made {
+                    dead_forget(h);
                     if !out.is_null() {
                         // SAFETY: the game's output pointer for the new swap-chain handle.
                         unsafe { out.write_unaligned(h) };
@@ -1714,7 +1790,9 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     if let Some(d) = take_deferred() {
         let full = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000;
         let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
-        if full && old == 0 && d.dev == dev {
+        let surface = u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap_or_default());
+        // oldSwapchain must belong to the same window (a new surface: the old one goes first)
+        if full && old == 0 && d.dev == dev && !realsc::on_other_surface(d.sc, surface) {
             bytes[0x60..0x68].copy_from_slice(&d.sc.to_le_bytes());
             ci_used = copy.as_ptr() as *const c_void;
             log(&format!("FG: new swap-chain replaces {:#x} (passed as oldSwapchain)", d.sc));
@@ -1723,6 +1801,17 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             destroy_now(&d, "the new swap-chain names its own oldSwapchain");
         }
     }
+    // the swap-chain this create replaces (the game's or ours): never "discarded" below
+    let first_old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+    // Streamline may leave the output untouched when it fails: a stale value there (often the
+    // game's current swap-chain) must never be taken for a new one
+    let clear_out = || {
+        if !out.is_null() && crate::writable(out as usize, 8) {
+            // SAFETY: the game's output pointer for the new handle, checked writable.
+            unsafe { out.write_unaligned(0) };
+        }
+    };
+    clear_out();
     // SAFETY: Streamline's vkCreateSwapchainKHR; ci_used is the game's struct or our full copy.
     let mut before = realsc::create_counts();
     let mut r = unsafe { f(dev, ci_used, alloc, out) };
@@ -1741,6 +1830,9 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         log(&format!("FG: vkCreateSwapchainKHR with TRANSFER_DST -> {r}; retrying with the game's usage flags"));
         let u = u32::from_le_bytes(bytes[0x38..0x3c].try_into().unwrap_or_default()) & !0x2;
         bytes[0x38..0x3c].copy_from_slice(&u.to_le_bytes());
+        // the failed create retired its oldSwapchain: it must not be named a second time
+        bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
+        clear_out();
         before = realsc::create_counts();
         r = unsafe { f(dev, ci_used, alloc, out) };
         has_dst = false;
@@ -1750,11 +1842,15 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     // swap-chain with the real loader first; re-create it a few times, then report a failure
     // rather than handing it to Streamline.
     if r == 0 && !out.is_null() {
-        type FD = unsafe extern "system" fn(usize, u64, *const c_void);
-        let destroy = |h: u64| {
-            // SAFETY: Streamline's vkDestroySwapchainKHR on the swap-chain it just created, before
-            // the game ever saw it (Streamline has built nothing for it yet).
-            unsafe { std::mem::transmute::<usize, FD>(orig(W_DESTROY_SWAPCHAIN))(dev, h, alloc) };
+        // Streamline's vkDestroySwapchainKHR on the handle it just returned, before the game ever
+        // saw it. Never on 0, on the swap-chain this create replaces, or on a handle that is a
+        // live real swap-chain of someone else (the output may hold a stale value).
+        let destroy = |h: u64, before: (u64, u64)| {
+            if h == 0 || h == first_old || (realsc::masked_failure(before) && realsc::is_live_any(h)) {
+                log(&format!("FG: unusable swap-chain handle {h:#x} is not a new one -> not destroyed"));
+                return;
+            }
+            let _ = sl_destroy_sc(dev, h, alloc);
         };
         // Streamline can report success although the real create below it failed (seen with
         // -3 on a fullscreen resolution change and with NATIVE_WINDOW_IN_USE). Such a handle is
@@ -1781,7 +1877,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                     "FG: Streamline returned swap-chain {h:#x} as created, but it is unusable ({why}; real create failed {streak} time(s) in a row), attempt {attempt}: discarded before the game sees it"
                 ));
             }
-            destroy(h);
+            destroy(h, before);
             destroy_leftovers(dev, alloc, "unusable new swap-chain: the window may be held by it");
             let _ = catch_unwind(|| realsc::destroy_orphans(&[], "the new swap-chain was unusable"));
             // the game's oldSwapchain is retired by the failed create (and may just have been
@@ -1803,6 +1899,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                 gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
             }
             std::thread::sleep(std::time::Duration::from_millis(100 * attempt as u64));
+            clear_out();
             before = realsc::create_counts();
             // SAFETY: as above.
             r = unsafe { f(dev, ci_used, alloc, out) };
@@ -1815,6 +1912,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         // SAFETY: the output pointer Streamline just wrote.
         let h = unsafe { out.read_unaligned() };
         let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+        dead_forget(h);
         if let Ok(mut g) = LIVE_SC.lock() {
             if h != 0 && !g.contains(&h) {
                 g.push(h);

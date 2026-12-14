@@ -3,6 +3,31 @@
 Each release on GitHub uses the section of its version below as its release notes
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.1.3] - 2026-12-14
+
+Swap-chain safety (from a full review of how the mod creates, replaces and destroys
+swap-chains, compared with the Vulkan rules).
+
+### Fixed
+- A swap-chain could be destroyed twice after Streamline hid a failed create: the handle the
+  game passed in was not cleared first, so a leftover value could be taken for a new swap-chain.
+  The output is now cleared before every create, and a swap-chain whose real swap-chain is
+  already gone is never destroyed again.
+- Drivers reuse swap-chain handle values. A new swap-chain with the value of one the mod had
+  destroyed earlier could have its later destroy ignored, which kept the window blocked. The
+  mod now forgets old entries when a handle value comes back, and checks FidelityFX swap-chains
+  first.
+- The game could use a swap-chain the mod had already destroyed for it (acquire, present, image
+  list, or as oldSwapchain of the next create). Such calls now return "out of date" (the game
+  re-creates its swap-chain) instead of reaching the driver.
+- A retry of a failed swap-chain create named the old swap-chain a second time, which Vulkan
+  forbids (the failed create had already retired it).
+- On a re-create while FSR FG was on, the mod waited for the GPU while FidelityFX's own threads
+  were still presenting. FidelityFX is now stopped first.
+- A held-back swap-chain is only handed over to a new swap-chain of the same window.
+- Swap-chain bookkeeping is cleared when the game destroys its device, and a missing destroy
+  function can no longer be called.
+
 ## [1.1.2] - 2026-12-14
 
 ### Fixed

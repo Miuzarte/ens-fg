@@ -99,6 +99,13 @@ type FnDestroy = unsafe extern "system" fn(usize, u64, *const c_void);
 
 fn note_created(dev: usize, ci: *const c_void, out: *mut u64, via: &'static str) {
     CREATED_N.fetch_add(1, SeqCst);
+    if let (false, Ok(mut d)) = (out.is_null(), DESTROYED.lock()) {
+        let mut h = [0u8; 8];
+        if safe_read(out as usize, &mut h) {
+            let v = u64::from_le_bytes(h);
+            d.retain(|&x| x != v);
+        }
+    }
     let streak = FAIL_STREAK.swap(0, Relaxed);
     if streak > 0 {
         log(&format!("FG: a real swap-chain was created again after {streak} failed attempt(s)"));
@@ -242,6 +249,11 @@ pub fn describe() -> String {
         .join(", ")
 }
 
+/// Real swap-chains destroyed lately (handle values: the driver reuses them, so a new create of
+/// the same value takes it out again). Lets a destroy through Streamline be skipped when the real
+/// swap-chain under the game's handle is already gone (a second destroy would reach the driver).
+static DESTROYED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
 /// A real swap-chain was destroyed (by anyone, through a tracked path or by us).
 pub fn note_destroyed(handle: u64) {
     if handle == 0 {
@@ -256,7 +268,39 @@ pub fn note_destroyed(handle: u64) {
         Err(_) => false,
     };
     if known {
+        if let Ok(mut d) = DESTROYED.lock() {
+            d.retain(|&x| x != handle);
+            if d.len() >= 64 {
+                d.remove(0);
+            }
+            d.push(handle);
+        }
         log(&format!("FG: real swap-chain {handle:#x} destroyed"));
+    }
+}
+
+/// The real swap-chain with this handle value was destroyed and not created again since.
+pub fn real_destroyed(handle: u64) -> bool {
+    handle != 0 && DESTROYED.lock().map(|d| d.contains(&handle)).unwrap_or(false)
+}
+
+/// A recorded real swap-chain with this handle value is alive.
+pub fn is_live_any(handle: u64) -> bool {
+    handle != 0 && LIVE.lock().map(|g| g.iter().any(|r| r.handle == handle)).unwrap_or(false)
+}
+
+/// The handle is a recorded real swap-chain of a different surface than `surface`.
+pub fn on_other_surface(handle: u64, surface: u64) -> bool {
+    LIVE.lock().map(|g| g.iter().any(|r| r.handle == handle && r.surface != 0 && surface != 0 && r.surface != surface)).unwrap_or(false)
+}
+
+/// The device is gone: its records are stale (handle values may come back on a new device).
+pub fn forget_device(dev: usize) {
+    if let Ok(mut g) = LIVE.lock() {
+        g.retain(|r| r.dev != dev);
+    }
+    if let Ok(mut d) = DESTROYED.lock() {
+        d.clear();
     }
 }
 
