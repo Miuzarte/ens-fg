@@ -249,22 +249,80 @@ static HAND_OVER: AtomicU64 = AtomicU64::new(0);
 pub fn hand_over(swapchain: u64) {
     HAND_OVER.store(swapchain, SeqCst);
 }
+/// Clears the hand-over; true if FidelityFX's real create used it (that swap-chain is then
+/// retired, even if the create failed, and must not be handed over again).
+pub fn hand_over_used() -> bool {
+    HAND_OVER.swap(0, SeqCst) == 0
+}
+
+/// VkSwapchainPresentScalingCreateInfoKHR/EXT sType (swap-chain maintenance 1)
+const ST_PRESENT_SCALING: u32 = 1_000_275_004;
+/// The game's present-scaling struct (0x20 bytes, pNext cleared) for FidelityFX's next real
+/// create. FidelityFX refuses create-info extensions, but without this one a swap-chain smaller
+/// than the screen (fullscreen at a lower resolution) is shown unscaled in the top-left corner,
+/// so it is added back to FidelityFX's own real vkCreateSwapchainKHR (x_create_sc).
+static SCALING: Mutex<Option<[u64; 4]>> = Mutex::new(None);
+
+/// Remembers the present-scaling struct of the game's create-info chain `first` (or none).
+fn set_scaling_from_chain(first: u64) {
+    let mut found = None;
+    let mut p = first as usize;
+    for _ in 0..8 {
+        let mut s = [0u64; 4];
+        // SAFETY: s is 0x20 bytes; safe_read validates the source range.
+        let b = unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, 0x20) };
+        if p == 0 || !safe_read(p, &mut b[..0x1c]) {
+            break;
+        }
+        let next = s[1] as usize;
+        if s[0] as u32 == ST_PRESENT_SCALING {
+            s[1] = 0;
+            s[3] &= 0xffff_ffff; // presentGravityY; the rest is padding
+            found = Some(s);
+            break;
+        }
+        p = next;
+    }
+    if let Ok(mut g) = SCALING.lock() {
+        *g = found;
+    }
+}
 
 unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
-    // VkSwapchainCreateInfoKHR is 0x68 bytes: sType @0, oldSwapchain @0x60
+    // VkSwapchainCreateInfoKHR is 0x68 bytes: sType @0, pNext @8, oldSwapchain @0x60
     let mut copy = [0u64; 13];
     let mut used = ci;
-    if HAND_OVER.load(SeqCst) != 0 {
+    // lives until the real call returns (the copy may point to it)
+    let mut scaling = SCALING.lock().ok().and_then(|mut g| g.take());
+    if HAND_OVER.load(SeqCst) != 0 || scaling.is_some() {
         // SAFETY: copy is 0x68 bytes; safe_read validates the source range.
         let bytes = unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr() as *mut u8, 0x68) };
-        if safe_read(ci as usize, bytes) && copy[0] as u32 == 1000001000 && copy[12] == 0 {
-            copy[12] = HAND_OVER.swap(0, SeqCst);
+        if safe_read(ci as usize, bytes) && copy[0] as u32 == 1000001000 {
+            if copy[12] == 0 && HAND_OVER.load(SeqCst) != 0 {
+                copy[12] = HAND_OVER.swap(0, SeqCst);
+            }
+            if let Some(s) = scaling.as_mut() {
+                if !super::realsc::pnext_types(copy[1]).contains(&ST_PRESENT_SCALING) {
+                    s[1] = copy[1];
+                    copy[1] = s.as_ptr() as u64;
+                    log(&format!(
+                        "FSR: the game's present scaling (behaviour {:#x}, gravity {:#x}/{:#x}) added to FidelityFX's real swap-chain",
+                        s[2] & 0xffff_ffff,
+                        s[2] >> 32,
+                        s[3] & 0xffff_ffff
+                    ));
+                }
+            }
             used = copy.as_ptr() as *const c_void;
         }
     }
+    // an oldSwapchain with present scaling: the new one keeps it (realsc::keep_old_scaling)
+    let mut copy2 = [0u64; 13];
+    let mut st = [0u64; 4];
+    let used = super::realsc::keep_old_scaling(used, &mut copy2, &mut st);
     // SAFETY: the real System32 function (stored before this wrapper was installed); `used` is
-    // the caller's struct or our full copy of it, which outlives the call.
+    // the caller's struct or our full copy of it (copy / copy2, with st), which outlive the call.
     let r = unsafe { std::mem::transmute::<usize, F>(R_CREATE_SC.load(SeqCst))(dev, used, al, out) };
     super::realsc::note_export_create(dev, used, out, r);
     if recording() {
@@ -279,8 +337,71 @@ unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const 
     }
     r
 }
+// ---- window hand-over from a FidelityFX swap-chain
+// Destroying a swap-chain and then creating the next one WITHOUT oldSwapchain can leave the
+// window busy for good (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR on every later create, e.g. after a
+// switch to windowed mode while FSR FG was on). So when the game drops a FidelityFX swap-chain,
+// FidelityFX's destroy of its REAL swap-chain is held back (`teardown_keep_window`); the next
+// swap-chain, FidelityFX or Streamline, takes the window over from it as oldSwapchain and it is
+// destroyed right after (fg.rs). Device / surface destroy flush it first.
+static KEEP_REAL: AtomicBool = AtomicBool::new(false);
+static RETIRED: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+
+/// `teardown`, but the real swap-chain under the FidelityFX one stays alive (see above).
+pub fn teardown_keep_window(dev: usize, why: &str) {
+    KEEP_REAL.store(true, SeqCst);
+    teardown(dev, why);
+    KEEP_REAL.store(false, SeqCst);
+}
+
+/// The held-back real swap-chain handle (0 = none; log only, never waits).
+pub fn retired_handle() -> String {
+    match RETIRED.try_lock() {
+        Ok(g) => g.map(|(_, sc)| format!("{sc:#x}")).unwrap_or_else(|| "none".into()),
+        Err(_) => "(busy)".into(),
+    }
+}
+
+/// The held-back real swap-chain (device, handle), if any; the caller now owns it.
+pub fn take_retired() -> Option<(usize, u64)> {
+    RETIRED.lock().ok().and_then(|mut g| g.take())
+}
+
+/// Destroys a real swap-chain with the System32 loader's function.
+pub fn destroy_real(dev: usize, sc: u64, why: &str) {
+    type F = unsafe extern "system" fn(usize, u64, *const c_void);
+    let d = R_DESTROY_SC.load(SeqCst);
+    if sc == 0 || d == 0 {
+        return;
+    }
+    if let Some(v) = Vk::get() {
+        vk!(v.wait_idle, fn(usize) -> i32, v.dev);
+    }
+    super::realsc::note_destroyed(sc);
+    // SAFETY: real vkDestroySwapchainKHR on a real swap-chain FidelityFX created and gave up
+    // (its own destroy was held back); nobody presents to it; GPU idle.
+    unsafe { std::mem::transmute::<usize, F>(d)(dev, sc, std::ptr::null()) };
+    log(&format!("FSR: real swap-chain {sc:#x} of the old FidelityFX swap-chain destroyed ({why})"));
+}
+
+/// Destroys the held-back real swap-chain, if any (device / surface going away).
+pub fn flush_retired(why: &str) {
+    if let Some((dev, sc)) = take_retired() {
+        destroy_real(dev, sc, why);
+    }
+}
+
 unsafe extern "system" fn x_destroy_sc(dev: usize, sc: u64, al: *const c_void) {
     type F = unsafe extern "system" fn(usize, u64, *const c_void);
+    if sc != 0 && KEEP_REAL.load(SeqCst) {
+        if let Ok(mut g) = RETIRED.lock() {
+            if g.is_none() {
+                *g = Some((dev, sc));
+                log(&format!("FSR: real swap-chain {sc:#x} kept alive: the next swap-chain takes the window over from it"));
+                return;
+            }
+        }
+    }
     super::realsc::note_destroyed(sc);
     if sc != 0 {
         if let Ok(mut g) = REC_LIVE.lock() {
@@ -496,6 +617,10 @@ fn game_queue_family() -> Option<u32> {
 /// The current swap-chain is ours (FidelityFX).
 pub fn active() -> bool {
     CHAIN_HANDLE.load(Relaxed) != 0
+}
+/// The FidelityFX swap-chain handle (0 = none; log only).
+pub fn chain_handle() -> u64 {
+    CHAIN_HANDLE.load(Relaxed)
 }
 pub fn owns(sc: u64) -> bool {
     sc != 0 && CHAIN_HANDLE.load(Relaxed) == sc
@@ -739,17 +864,15 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     let gq = GAME_QUEUE.load(SeqCst);
     let gfam = game_queue_family()?;
     let pd = PHYS_DEV.load(SeqCst);
-    // FidelityFX refuses VkSwapchainLatencyCreateInfoNV (the game's own Reflex): left out. The
-    // game's Reflex calls never reach its swap-chain (reflex.rs); the mod runs Reflex then.
+    // FidelityFX's swap-chain takes no create-info extensions: it fails on the game's
+    // VkSwapchainLatencyCreateInfoNV (own Reflex; reflex.rs keeps those calls away from it, the
+    // mod runs Reflex then), wherever it sits in the chain, e.g. behind
+    // VkSwapchainPresentScalingCreateInfoEXT. The whole chain is left out; present() drops the
+    // present-time pNext as well. Logged below as "game pNext".
+    // Exception: the present-scaling struct goes to the driver's real create (x_create_sc).
+    let game_chain = ci[1];
     let mut ci = *ci;
-    for _ in 0..8 {
-        let mut b = [0u8; 16];
-        let p = ci[1] as usize;
-        if p == 0 || !safe_read(p, &mut b) || u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) != 1_000_505_007 {
-            break;
-        }
-        ci[1] = u64::from_le_bytes(b[8..16].try_into().unwrap_or_default());
-    }
+    ci[1] = 0;
     // SAFETY: ci is 0x68 bytes of plain data.
     let cib = unsafe { std::slice::from_raw_parts(ci.as_ptr() as *const u8, 0x68) };
     let u = |o: usize| u32::from_le_bytes(cib[o..o + 4].try_into().unwrap_or_default());
@@ -773,9 +896,9 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
         present: QueueInfo { queue: PRESENT_Q.load(SeqCst), family: PRESENT_FAM.load(SeqCst), submit: 0 },
         acquire: QueueInfo { queue: ACQ_Q.load(SeqCst), family: ACQ_FAM.load(SeqCst), submit: 0 },
     };
-    // what FidelityFX gets (it refuses swap-chain create extensions it does not know)
+    // what the game asked for (FidelityFX gets none of it, see above)
     let mut chain = Vec::new();
-    let mut p = ci[1] as usize;
+    let mut p = game_chain as usize;
     while p != 0 && chain.len() < 8 {
         let mut b = [0u8; 16];
         if !safe_read(p, &mut b) {
@@ -786,7 +909,7 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
         p = u64::from_le_bytes(b[8..16].try_into().unwrap_or_default()) as usize;
     }
     log(&format!(
-        "FSR: creating the FidelityFX swap-chain: flags {:#x}, minImageCount {}, usage {:#x}, sharing {}, present mode {}, pNext [{}], present queue {:#x} (family {}), acquire queue {:#x} (family {})",
+        "FSR: creating the FidelityFX swap-chain: flags {:#x}, minImageCount {}, usage {:#x}, sharing {}, present mode {}, game pNext [{}] (left out), present queue {:#x} (family {}), acquire queue {:#x} (family {})",
         u(0x10), u(0x20), u(0x38), u(0x3c), u(0x58), chain.join(","),
         desc.present.queue, desc.present.family, desc.acquire.queue, desc.acquire.family
     ));
@@ -797,12 +920,28 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
         g.clear();
     }
     let mut sc_ctx = 0usize;
+    set_scaling_from_chain(game_chain);
     let _ = REC.try_with(|r| r.set(true));
     // SAFETY: documented ffxCreateContext; desc + chained version struct live on our stack.
     let r = in_sl(|| unsafe { (f.create)(&mut sc_ctx, &mut desc.h, 0) });
     let _ = REC.try_with(|r| r.set(false));
+    // only for this create (normally taken by it already)
+    if let Ok(mut g) = SCALING.lock() {
+        *g = None;
+    }
     let lines = REC_LINES.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
-    log(&format!("FSR: swap-chain context -> {r} (ctx {sc_ctx:#x}, swap-chain {sc:#x}, {w}x{h} format {fmt} colour space {cs}, game queue {gq:#x} family {gfam})"));
+    // ffx_api.h return codes
+    let rname = match r {
+        0 => "OK",
+        1 => "ERROR",
+        2 => "ERROR_UNKNOWN_DESCTYPE",
+        3 => "ERROR_RUNTIME_ERROR",
+        4 => "NO_PROVIDER",
+        5 => "ERROR_MEMORY",
+        6 => "ERROR_PARAMETER",
+        _ => "other",
+    };
+    log(&format!("FSR: swap-chain context -> {r} {rname} (ctx {sc_ctx:#x}, swap-chain {sc:#x}, {w}x{h} format {fmt} colour space {cs}, game queue {gq:#x} family {gfam})"));
     if r != 0 || sc_ctx == 0 || sc == 0 {
         for l in &lines {
             log(&format!("FSR:   FidelityFX Vulkan call: {l}"));
@@ -1038,6 +1177,14 @@ fn prepare(f: &Ffx, c: &Chain, queue: usize, family: u32, fi: &FrameInput, wait:
     let v = Vk::get()?;
     let inp = &fi.inp;
     let cam = inp.cam?;
+    // the context was created with max render size = display size (Render Scale <= 100 %)
+    if inp.rw > c.w || inp.rh > c.h {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            log(&format!("FSR: render size {}x{} is larger than the display {}x{} (Render Scale above 100 %) -> no frame generation", inp.rw, inp.rh, c.w, c.h));
+        }
+        return None;
+    }
     let state_of = |layout: u32| match layout {
         5 => Some(STATE_READ),
         1 => Some(STATE_UAV),

@@ -141,13 +141,17 @@ fn capture(u: usize, params: usize) {
     }
     let f = |o: usize| f32::from_le_bytes(p[o..o + 4].try_into().unwrap_or_default());
     let u32_at = |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap_or_default());
-    // only the main view: its output target is backbuffer sized
+    // Only the main view. Its upscaler output is the swap-chain size times the game's Render
+    // Scale (below 100 % the game stretches it to the window in a later pass), so it is
+    // recognised by the swap-chain's aspect ratio and a plausible size, not by an exact match.
     let out = tex_of(params + 0x40);
     let sw = fg::swap_size();
     if let (Some(o), Some((w, h))) = (out, sw) {
-        if (o.w, o.h) != (w, h) {
+        if !is_main_view_output(o.w, o.h, w, h) {
+            note_view_skip(o.w, o.h, w, h);
             return;
         }
+        note_render_scale(o.w, o.h, w, h);
     }
     let (Some(depth), Some(mv)) = (tex_of(params + 0x20), tex_of(params + 0x30)) else {
         fg::note_input_problem("depth / motion-vector textures unreadable at the upscaler hook");
@@ -182,13 +186,48 @@ fn capture(u: usize, params: usize) {
     if k < 5 || k % 3000 == 0 {
         let fmt = |c: &Option<fg::Cam>| c.map(|c| format!("pos=({},{},{}) q=({:.4},{:.4},{:.4},{:.4})", c.pos[0] >> 32, c.pos[1] >> 32, c.pos[2] >> 32, c.q[0], c.q[1], c.q[2], c.q[3])).unwrap_or_else(|| "none".into());
         log(&format!(
-            "INPUTS #{k}: view={view:#x} frame-view cam {} | camera-hook cam {} | depth {:#x} fmt {} {}x{} | mv {:#x} fmt {} {}x{} | jitter valid={} ({:.3},{:.3}) render {rw}x{rh} reset={reset} tid={}",
-            fmt(&view_cam), fmt(&hook_cam), depth.img, depth.fmt, depth.w, depth.h, mv.img, mv.fmt, mv.w, mv.h, p[8], jitter[0], jitter[1], fg::tid()
+            "INPUTS #{k}: view={view:#x} frame-view cam {} | camera-hook cam {} | depth {:#x} fmt {} {}x{} | mv {:#x} fmt {} {}x{} | jitter valid={} ({:.3},{:.3}) render {rw}x{rh} output {} reset={reset} tid={}",
+            fmt(&view_cam), fmt(&hook_cam), depth.img, depth.fmt, depth.w, depth.h, mv.img, mv.fmt, mv.w, mv.h, p[8], jitter[0], jitter[1],
+            out.map(|o| format!("{}x{}", o.w, o.h)).unwrap_or_else(|| "?".into()), fg::tid()
         ));
     }
     let view_ok = view_cam.is_some();
     let cam = view_cam.or(hook_cam);
     fg::push_inputs(fg::Inputs { depth, mv, jitter, rw, rh, mvs: [1.0, 1.0], reset, cam, view_cam: view_ok });
+}
+
+/// The main view's upscaler output: same aspect ratio as the swap-chain (within 1.5 %, for
+/// rounding of the scaled size) and between a quarter and twice its size per axis (the game's
+/// Render Scale range lies well inside). Secondary views (UI previews) differ in aspect or size.
+pub(crate) fn is_main_view_output(ow: u32, oh: u32, sw: u32, sh: u32) -> bool {
+    if ow == 0 || oh == 0 || sw == 0 || sh == 0 {
+        return false;
+    }
+    let (ow, oh, sw, sh) = (ow as u64, oh as u64, sw as u64, sh as u64);
+    // |ow/oh - sw/sh| <= 1.5 % of sw/sh  <=>  |ow*sh - oh*sw| * 1000 <= 15 * oh*sw
+    let aspect_ok = (ow * sh).abs_diff(oh * sw) * 1000 <= 15 * oh * sw;
+    let size_ok = ow * 4 >= sw && oh * 4 >= sh && ow <= sw * 2 && oh <= sh * 2;
+    aspect_ok && size_ok
+}
+
+/// A skipped upscaler call is logged whenever its sizes change (at most 20 times), so a view
+/// filter that drops the main view shows up in the log instead of failing silently.
+fn note_view_skip(ow: u32, oh: u32, sw: u32, sh: u32) {
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    static N: AtomicU32 = AtomicU32::new(0);
+    let key = ((ow as usize) << 48) ^ ((oh as usize) << 32) ^ ((sw as usize) << 16) ^ sh as usize;
+    if LAST.swap(key, Relaxed) != key && N.fetch_add(1, Relaxed) < 20 {
+        log(&format!("INPUTS: upscaler output {ow}x{oh} is not the main view (swap-chain {sw}x{sh}) -> ignored"));
+    }
+}
+
+/// Logs when the main view's output size changes relative to the swap-chain (Render Scale).
+fn note_render_scale(ow: u32, oh: u32, sw: u32, sh: u32) {
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    let key = ((ow as usize) << 48) ^ ((oh as usize) << 32) ^ ((sw as usize) << 16) ^ sh as usize;
+    if LAST.swap(key, Relaxed) != key {
+        log(&format!("INPUTS: main view output {ow}x{oh}, swap-chain {sw}x{sh} (render scale {:.0} %)", ow as f64 * 100.0 / sw as f64));
+    }
 }
 
 unsafe extern "system" fn h_upscale(fb: usize, u: usize, params: usize, r9: usize) -> usize {
@@ -418,4 +457,26 @@ pub fn game_vsync() -> Option<bool> {
     let opt = safe_read_u64(root.checked_add(0xd0)?)? as usize;
     let mut b = [0u8; 1];
     (opt != 0 && safe_read(opt + l.vsync_off, &mut b)).then(|| b[0] != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_main_view_output as main;
+
+    #[test]
+    fn main_view_filter() {
+        // native and Render Scale below / above 100 % on 16:9 and 16:10
+        assert!(main(2560, 1440, 2560, 1440));
+        assert!(main(1715, 965, 2560, 1440)); // 67 %
+        assert!(main(1280, 720, 2560, 1440)); // 50 %
+        assert!(main(1344, 840, 1920, 1200)); // 70 % on 16:10
+        assert!(main(683, 384, 1366, 768)); // rounding
+        assert!(main(3840, 2160, 2560, 1440)); // 150 %
+        // secondary views: other aspect, tiny, or far larger
+        assert!(!main(512, 512, 2560, 1440));
+        assert!(!main(2560, 1600, 2560, 1440));
+        assert!(!main(320, 180, 2560, 1440));
+        assert!(!main(7680, 4320, 2560, 1440));
+        assert!(!main(0, 0, 2560, 1440));
+    }
 }

@@ -3,6 +3,39 @@
 Each release on GitHub uses the section of its version below as its release notes
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.1.2] - 2026-12-14
+
+### Fixed
+- DLSS FG and FSR FG generated no frames when the game's Render Scale was below 100 %
+  (issue #1). The mod now recognises the game's main view by its aspect ratio instead of
+  requiring it to be exactly the window size.
+- Switching from DLSS FG to FSR FG could freeze the game in HDR. FidelityFX refused the game's
+  swap-chain when the game listed its present modes before its Reflex settings, and the fallback
+  then left the window blocked. FidelityFX now gets the swap-chain without the game's extensions,
+  and a failed switch falls back without blocking the window.
+- Switching between fullscreen and windowed (or any other swap-chain re-creation) while FSR FG
+  was on could make the game lag and glitch until restart: the old FidelityFX swap-chain was
+  destroyed before the new one was created, and the window stayed blocked. The new swap-chain
+  now takes the window over from the old one, as with DLSS FG.
+- With FSR FG, fullscreen at a resolution below the screen's showed the picture small in the
+  top-left corner instead of scaled to the screen. The game's scaling request now reaches the
+  driver again.
+- A crash when the game re-created its swap-chain with DLSS FG on and the driver refused it:
+  Streamline still reported success, and the game crashed on the unusable swap-chain (inside
+  the Steam overlay). Such a swap-chain is now discarded and created again, or the failure is
+  reported to the game, which handles it.
+- A freeze (or the crash above) when the fullscreen resolution went from a lower resolution back
+  to the screen's own one with FG on: the driver refused the new swap-chain because the old one
+  used present scaling and the new one did not. The new swap-chain now keeps the old scaling
+  setting, which changes nothing on screen at the screen's own size.
+
+### Added
+- The log now says when an upscaler call is ignored as not the main view, and shows the
+  main view's output size and render scale.
+- Swap-chain diagnostics: a full state snapshot (`SWAPCHAIN STATE`) at every switch between
+  DLSS FG and FSR FG and whenever a swap-chain is refused, error names for failed creates, and
+  repeated failures are summarised instead of flooding the log.
+
 ## [1.1.1] - 2026-12-11
 
 ### Changed
@@ -48,7 +81,7 @@ version (build 25988036) keeps working.
 
 First release.
 
-- Frame Generation row in Settings > Graphics: Off / DLSS FG (2x–6x) / FSR FG (AMD
+- Frame Generation row in Settings > Graphics: Off / DLSS FG (2xâ€“6x) / FSR FG (AMD
   FidelityFX, 2x).
 - DLSS Model row: Auto / M / L / K / J, applied instantly.
 - FPS overlay (F9), frame generation hotkey (F10).

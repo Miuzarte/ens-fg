@@ -28,6 +28,68 @@ struct Real {
     via: &'static str,
     /// ms since start
     at: u64,
+    /// its VkSwapchainPresentScalingCreateInfoEXT (behaviour, gravity x, gravity y), if any
+    scaling: Option<[u32; 3]>,
+}
+
+const ST_SWAPCHAIN_CI: u32 = 1_000_001_000;
+const ST_PRESENT_SCALING: u32 = 1_000_275_004;
+
+/// The present scaling struct in a pNext chain (bounded walk, every read checked).
+fn scaling_in_chain(first: u64) -> Option<[u32; 3]> {
+    let mut next = first as usize;
+    for _ in 0..8 {
+        if next == 0 {
+            break;
+        }
+        let mut h = [0u8; 0x1c];
+        if !safe_read(next, &mut h) {
+            break;
+        }
+        let u = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap_or_default());
+        if u(0) == ST_PRESENT_SCALING {
+            return Some([u(0x10), u(0x14), u(0x18)]);
+        }
+        next = u64::from_le_bytes(h[8..16].try_into().unwrap_or_default()) as usize;
+    }
+    None
+}
+
+/// The NVIDIA driver refuses (VK_ERROR_INITIALIZATION_FAILED) a swap-chain without present
+/// scaling that replaces (oldSwapchain) one created with it: seen twice when the fullscreen
+/// resolution went from 1920x1200 (scaled to the 2560x1440 screen) back to 2560x1440. After that
+/// refusal the window stays busy for good (every later create: NATIVE_WINDOW_IN_USE, frozen game;
+/// once Streamline even reported the failed create as success and the game crashed).
+/// So a create that names an oldSwapchain with present scaling and has none itself gets the old
+/// one's scaling: at the screen's own size it changes nothing on screen. `buf` / `st` hold the
+/// changed create info and the added struct; returns the create info to pass down.
+pub fn keep_old_scaling(ci: *const c_void, buf: &mut [u64; 13], st: &mut [u64; 4]) -> *const c_void {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: buf is 0x68 bytes; safe_read validates the source range.
+        let b = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, 0x68) };
+        if ci.is_null() || !safe_read(ci as usize, b) || u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) != ST_SWAPCHAIN_CI {
+            return ci;
+        }
+        let old = buf[12]; // oldSwapchain @0x60
+        if old == 0 || scaling_in_chain(buf[1]).is_some() {
+            return ci;
+        }
+        let Some(s) = LIVE.lock().ok().and_then(|g| g.iter().find(|r| r.handle == old).and_then(|r| r.scaling)) else {
+            return ci;
+        };
+        // VkSwapchainPresentScalingCreateInfoEXT: sType, pNext, scalingBehavior, presentGravityX, presentGravityY
+        st[0] = ST_PRESENT_SCALING as u64;
+        st[1] = buf[1];
+        st[2] = s[0] as u64 | ((s[1] as u64) << 32);
+        st[3] = s[2] as u64;
+        buf[1] = st.as_ptr() as u64;
+        log(&format!(
+            "FG: new swap-chain replaces {old:#x}, which had present scaling (behaviour {:#x}, gravity {:#x}/{:#x}): kept for the new one (the driver refuses the change)",
+            s[0], s[1], s[2]
+        ));
+        buf.as_ptr() as *const c_void
+    }))
+    .unwrap_or(ci)
 }
 
 static LIVE: Mutex<Vec<Real>> = Mutex::new(Vec::new());
@@ -36,6 +98,11 @@ type FnCreate = unsafe extern "system" fn(usize, *const c_void, *const c_void, *
 type FnDestroy = unsafe extern "system" fn(usize, u64, *const c_void);
 
 fn note_created(dev: usize, ci: *const c_void, out: *mut u64, via: &'static str) {
+    CREATED_N.fetch_add(1, SeqCst);
+    let streak = FAIL_STREAK.swap(0, Relaxed);
+    if streak > 0 {
+        log(&format!("FG: a real swap-chain was created again after {streak} failed attempt(s)"));
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let mut h = [0u8; 8];
         if out.is_null() || !safe_read(out as usize, &mut h) {
@@ -47,16 +114,20 @@ fn note_created(dev: usize, ci: *const c_void, out: *mut u64, via: &'static str)
         }
         // VkSwapchainCreateInfoKHR: surface @0x18, oldSwapchain @0x60
         let mut b = [0u8; 0x68];
-        let (surface, old) = if safe_read(ci as usize, &mut b) {
-            (u64::from_le_bytes(b[0x18..0x20].try_into().unwrap_or_default()), u64::from_le_bytes(b[0x60..0x68].try_into().unwrap_or_default()))
+        let (surface, old, scaling) = if safe_read(ci as usize, &mut b) {
+            (
+                u64::from_le_bytes(b[0x18..0x20].try_into().unwrap_or_default()),
+                u64::from_le_bytes(b[0x60..0x68].try_into().unwrap_or_default()),
+                scaling_in_chain(u64::from_le_bytes(b[8..16].try_into().unwrap_or_default())),
+            )
         } else {
-            (0, 0)
+            (0, 0, None)
         };
         let live = match LIVE.lock() {
             Ok(mut g) => {
                 g.retain(|r| r.handle != handle);
                 if g.len() < 64 {
-                    g.push(Real { handle, dev, surface, old, via, at: crate::ms_since_start() as u64 });
+                    g.push(Real { handle, dev, surface, old, via, at: crate::ms_since_start() as u64, scaling });
                 }
                 g.iter().map(|r| r.handle).collect::<Vec<_>>()
             }
@@ -66,32 +137,109 @@ fn note_created(dev: usize, ci: *const c_void, out: *mut u64, via: &'static str)
     }));
 }
 
-/// A real create failed: log what was asked for, so the reason shows in the log.
+/// sTypes of a pNext chain (bounded walk, every read checked).
+pub fn pnext_types(first: u64) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut next = first as usize;
+    while next != 0 && chain.len() < 8 {
+        let mut h = [0u8; 16];
+        if !safe_read(next, &mut h) {
+            break;
+        }
+        chain.push(u32::from_le_bytes(h[0..4].try_into().unwrap_or_default()));
+        next = u64::from_le_bytes(h[8..16].try_into().unwrap_or_default()) as usize;
+    }
+    chain
+}
+
+/// Real creates that failed in a row (0 after any success). A game that keeps retrying a
+/// refused swap-chain would otherwise flood the log: see `log_failure`.
+static FAIL_STREAK: AtomicU32 = AtomicU32::new(0);
+
+pub fn fail_streak() -> u32 {
+    FAIL_STREAK.load(Relaxed)
+}
+
+/// Real creates that succeeded / failed so far (all paths). Around a call to Streamline's
+/// vkCreateSwapchainKHR they tell whether Streamline really got a driver swap-chain.
+static CREATED_N: AtomicU64 = AtomicU64::new(0);
+static FAILED_N: AtomicU64 = AtomicU64::new(0);
+
+pub fn create_counts() -> (u64, u64) {
+    (CREATED_N.load(SeqCst), FAILED_N.load(SeqCst))
+}
+
+/// Streamline reported success, but between `before` (create_counts) and now a real create
+/// failed and none succeeded: its swap-chain has no driver swap-chain under it. Handing it to
+/// the game crashes (Steam overlay's vkGetSwapchainImagesKHR dereferenced null on such a handle).
+pub fn masked_failure(before: (u64, u64)) -> bool {
+    let (c, f) = create_counts();
+    f > before.1 && c == before.0
+}
+
+/// Whether failure number `n` of a streak is logged in full: the first 8, then every 50th.
+pub fn log_failure(n: u32) -> bool {
+    n <= 8 || n % 50 == 0
+}
+
+/// A real create failed: log what was asked for, so the reason shows in the log. The first
+/// failure of a streak (and every 200th) also logs the full swap-chain state.
 fn note_failed(ci: *const c_void, r: i32, via: &'static str) {
+    FAILED_N.fetch_add(1, SeqCst);
+    let n = FAIL_STREAK.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n % 200 == 0 {
+        log_swapchain_state(&format!("real vkCreateSwapchainKHR failed ({r}), failure {n} in a row"));
+    }
+    if !log_failure(n) {
+        return;
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let mut b = [0u8; 0x68];
         if ci.is_null() || !safe_read(ci as usize, &mut b) {
-            log(&format!("FG: real vkCreateSwapchainKHR through {via} FAILED ({r})"));
+            log(&format!("FG: real vkCreateSwapchainKHR through {via} FAILED ({r}), failure {n} in a row"));
             return;
         }
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
         let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default());
-        // pNext chain: sType of each struct (bounded walk, every read checked)
-        let mut chain = Vec::new();
-        let mut next = u64_at(8) as usize;
-        while next != 0 && chain.len() < 8 {
-            let mut h = [0u8; 16];
-            if !safe_read(next, &mut h) {
-                break;
-            }
-            chain.push(u32::from_le_bytes(h[0..4].try_into().unwrap_or_default()));
-            next = u64::from_le_bytes(h[8..16].try_into().unwrap_or_default()) as usize;
-        }
+        let chain = pnext_types(u64_at(8));
         log(&format!(
-            "FG: real vkCreateSwapchainKHR through {via} FAILED ({r}): flags {:#x}, surface {:#x}, images {}, format {}, colour space {}, {}x{}, usage {:#x}, present mode {}, oldSwapchain {:#x}, pNext sTypes {chain:?}",
-            u32_at(0x10), u64_at(0x18), u32_at(0x20), u32_at(0x24), u32_at(0x28), u32_at(0x2c), u32_at(0x30), u32_at(0x38), u32_at(0x58), u64_at(0x60)
+            "FG: real vkCreateSwapchainKHR through {via} FAILED ({r} = {}), failure {n} in a row: flags {:#x}, surface {:#x}, images {}, format {}, colour space {}, {}x{}, usage {:#x}, present mode {}, oldSwapchain {:#x}, pNext sTypes {chain:?}",
+            vk_result_name(r), u32_at(0x10), u64_at(0x18), u32_at(0x20), u32_at(0x24), u32_at(0x28), u32_at(0x2c), u32_at(0x30), u32_at(0x38), u32_at(0x58), u64_at(0x60)
         ));
     }));
+}
+
+/// Names of the VkResults a swap-chain create can return (log only).
+pub fn vk_result_name(r: i32) -> &'static str {
+    match r {
+        0 => "VK_SUCCESS",
+        1000001003 => "VK_SUBOPTIMAL_KHR",
+        -1 => "VK_ERROR_OUT_OF_HOST_MEMORY",
+        -2 => "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+        -3 => "VK_ERROR_INITIALIZATION_FAILED",
+        -4 => "VK_ERROR_DEVICE_LOST",
+        -1000000000 => "VK_ERROR_SURFACE_LOST_KHR",
+        -1000000001 => "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR (another swap-chain still holds the window)",
+        -1000001004 => "VK_ERROR_OUT_OF_DATE_KHR",
+        -1000255000 => "VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT",
+        _ => "other",
+    }
+}
+
+/// Every recorded real swap-chain with its origin (log only).
+pub fn describe() -> String {
+    let now = crate::ms_since_start() as u64;
+    let g = match LIVE.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => return "(locked)".into(),
+    };
+    if g.is_empty() {
+        return "none".into();
+    }
+    g.iter()
+        .map(|r| format!("{:#x} (through {}, surface {:#x}, oldSwapchain {:#x}, {} ms old)", r.handle, r.via, r.surface, r.old, now.saturating_sub(r.at)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A real swap-chain was destroyed (by anyone, through a tracked path or by us).
@@ -118,8 +266,12 @@ macro_rules! pair {
         static $rc: AtomicUsize = AtomicUsize::new(0);
         static $rd: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "system" fn $c(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
+            let mut buf = [0u64; 13];
+            let mut st = [0u64; 4];
+            let ci = keep_old_scaling(ci, &mut buf, &mut st);
             // SAFETY: the real function this lookup path returned (non-zero: the wrapper is only
-            // handed out after storing it), the caller's own arguments.
+            // handed out after storing it), the caller's arguments (create info: the caller's, or
+            // our copy of it with one struct added in front of its pNext, both alive for the call).
             let r = unsafe { std::mem::transmute::<usize, FnCreate>($rc.load(SeqCst))(dev, ci, al, out) };
             if r == 0 {
                 note_created(dev, ci, out, $via);
