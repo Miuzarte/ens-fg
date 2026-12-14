@@ -1,9 +1,14 @@
-# Builds the release DLL and writes dist\EnshroudedFrameGen-<version>.zip (and -kiln.zip, the same
-# files plus native.json for the Kiln launcher), laid out like the
-# game folder (missing NVIDIA / AMD DLLs are downloaded first by tools\fetch-third-party.ps1):
-#   vulkan-1.dll                       (next to enshrouded.exe)
-#   Mods\EnshroudedFrameGen\           NVIDIA + AMD DLLs (verified against third_party\SHA256SUMS),
-#                                      licenses\, README.txt
+# Builds the release DLL and writes (missing NVIDIA / AMD DLLs are downloaded first by
+# tools\fetch-third-party.ps1):
+#   dist\EnshroudedFrameGen-<version>.zip       manual install, laid out like the game folder:
+#     vulkan-1.dll                              (next to enshrouded.exe)
+#     Mods\EnshroudedFrameGen\                  NVIDIA + AMD DLLs (verified against
+#                                               third_party\SHA256SUMS), licenses\, README.txt,
+#                                               native.json + a copy of vulkan-1.dll: Kiln's
+#                                               "found in the game folder" list then adds this
+#                                               folder as one native mod
+#   dist\EnshroudedFrameGen-<version>-kiln.zip  for the Kiln launcher: the contents of
+#                                               Mods\EnshroudedFrameGen at the zip root
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 Push-Location $root
@@ -31,10 +36,16 @@ try {
     }
     Copy-Item (Join-Path $tp "licenses\*") (Join-Path $mod "licenses")
     Copy-Item (Join-Path $root "release\README.txt") (Join-Path $mod "README.txt")
+    # Kiln native mod (https://github.com/frostdev-ops/kiln docs/kiln/native-mods.md): native.json
+    # may only name DLLs inside its own folder, so the folder carries its own vulkan-1.dll. In a
+    # manual install that copy is never loaded (the game loads the one next to enshrouded.exe).
+    $native = (Get-Content (Join-Path $root "release\native.json") -Raw).Replace('@VERSION@', $ver)
+    [System.IO.File]::WriteAllText((Join-Path $mod "native.json"), $native, (New-Object System.Text.UTF8Encoding($false)))
+    Copy-Item (Join-Path $root "target\release\vulkan_1.dll") (Join-Path $mod "vulkan-1.dll")
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     # contents at the zip root (extract straight into the game folder); entry names with "/"
     # (Windows PowerShell's CreateFromDirectory writes "\", which some unzip tools mishandle)
-    function Write-Zip([string]$from, [string]$zip, [hashtable]$extra) {
+    function Write-Zip([string]$from, [string]$zip) {
         if (Test-Path $zip) { Remove-Item $zip -Force }
         $fs = [System.IO.File]::Open($zip, [System.IO.FileMode]::CreateNew)
         $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -44,20 +55,14 @@ try {
                 $entry = $f.FullName.Substring($base.Length).Replace('\', '/')
                 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($za, $f.FullName, $entry, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
             }
-            foreach ($k in $extra.Keys) {
-                $e = $za.CreateEntry($k, [System.IO.Compression.CompressionLevel]::Optimal)
-                $w = New-Object System.IO.StreamWriter($e.Open(), (New-Object System.Text.UTF8Encoding($false)))
-                try { $w.Write($extra[$k]) } finally { $w.Dispose() }
-            }
         } finally { $za.Dispose(); $fs.Dispose() }
         $h = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
         Write-Host "Package: $zip"
         Write-Host "SHA-256: $h"
     }
     # manual install: extract into the game folder
-    Write-Zip $stage (Join-Path $dist "$name.zip") @{}
-    # Kiln: the same files plus native.json at the root (one native mod, loaded by Kiln before
-    # the game loads Vulkan; https://github.com/frostdev-ops/kiln docs/kiln/native-mods.md)
-    $native = (Get-Content (Join-Path $root "release\native.json") -Raw).Replace('@VERSION@', $ver)
-    Write-Zip $stage (Join-Path $dist "$name-kiln.zip") @{ 'native.json' = $native }
+    Write-Zip $stage (Join-Path $dist "$name.zip")
+    # Kiln: the mod folder alone, native.json at the root (one native mod, loaded by Kiln before
+    # the game loads Vulkan)
+    Write-Zip $mod (Join-Path $dist "$name-kiln.zip")
 } finally { Pop-Location }

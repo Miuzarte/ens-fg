@@ -204,11 +204,18 @@ thread_local! {
 
 fn dirs() -> &'static (PathBuf, PathBuf) {
     DIRS.get_or_init(|| {
-        // the mod folder sits next to this DLL: in the game folder, or in Kiln's library when
-        // Kiln loads us (native.json); the game folder is the exe's
+        // the mod folder sits next to this DLL: Mods\EnshroudedFrameGen in the game folder (manual
+        // install), or this DLL's own folder when Kiln loads us from its library (native.json;
+        // the Kiln zip and a folder Kiln added from the game folder are flat). The game folder is
+        // the exe's.
         let me = module_of(dirs as *const () as usize).map(|(_, p)| p).unwrap_or_default();
         let here = me.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-        let fg = here.join(MOD_DIR);
+        let nested = here.join(MOD_DIR);
+        let fg = if !nested.is_dir() && here.join("sl.interposer.dll").is_file() && here.join("native.json").is_file() {
+            here.clone()
+        } else {
+            nested
+        };
         let game = {
             let mut buf = vec![0u16; 1024];
             // SAFETY: NULL = the exe; buffer valid for its length.
@@ -487,6 +494,10 @@ fn state() -> &'static State {
                 return State { sl_gipa: 0, sl_gdpa: 0 };
             }
             log(&format!("==== {VERSION} start, game dir {} ====", game.display()));
+            if let Some(other) = other_copy_active() {
+                log(&format!("another copy of this mod is the process's vulkan-1.dll ({}): this copy stays a pass-through", other.display()));
+                return State { sl_gipa: 0, sl_gdpa: 0 };
+            }
             if sys().is_none() {
                 return State { sl_gipa: 0, sl_gdpa: 0 };
             }
@@ -597,6 +608,23 @@ std::arch::global_asm!(
     gi = sym gipa_impl,
     gd = sym gdpa_impl,
 );
+
+/// Two copies of this DLL in one process (Kiln's library copy and the one in the game folder, or
+/// a package Kiln split): the one a by-name lookup of "vulkan-1.dll" finds is the one the game
+/// and Kiln use. Any other copy must never start Streamline. Some(path of the active copy).
+fn other_copy_active() -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> HMODULE;
+    }
+    let me = module_of(other_copy_active as *const () as usize)?.0;
+    // SAFETY: NUL-terminated name, no refcount change.
+    let h = unsafe { GetModuleHandleW(wide(Path::new("vulkan-1.dll")).as_ptr()) };
+    if h.is_null() || h == me || proc(h, "ens_fg_selftest") == 0 {
+        return None;
+    }
+    module_of(h as usize).map(|(_, p)| p)
+}
 
 fn caller_is_game(ret: usize) -> bool {
     #[link(name = "kernel32")]

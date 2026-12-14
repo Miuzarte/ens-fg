@@ -16,15 +16,21 @@ Kiln support.
   tool, it now gives NVIDIA Streamline, NGX and AMD FidelityFX separate entry points that lead
   straight to Windows' Vulkan loader, and keeps the hooked ones for the game, so the tool
   sits in front of frame generation. If that cannot be set up, the mod stays off for the
-  session and ens-fg.log says why.
+  session and ens-fg.log says why. This also works when Kiln has already hooked the game's
+  GetProcAddress import itself (Kiln's assets service does): the mod passes every lookup that
+  is not one of its own exports on to Kiln's hook.
 - A second release zip, EnshroudedFrameGen-<version>-kiln.zip, for the Kiln launcher (drop it
   onto the launcher). It carries a native.json, so Kiln loads the mod itself, lists it as one
-  mod, can switch it per profile and checks GitHub for new versions. The mod finds its files
-  next to its own DLL, so it also runs from Kiln's library.
+  mod and can switch it per profile. The mod finds its files next to its own DLL, so it also
+  runs from Kiln's library.
+- A manual install can be taken into Kiln: Mods\EnshroudedFrameGen now carries a native.json
+  and its own copy of vulkan-1.dll (never loaded by the game), so "Add" in Kiln's list of mods
+  found in the game folder takes it in as one mod instead of one mod per DLL.
+- If two copies of the mod are loaded into the game at once, only the one the game uses runs;
+  the other stays a pass-through.
 
 ### Changed
-- The release has two zips: the usual one for the game folder and the Kiln one. Use one of
-  the two.
+- The release has two zips: the usual one for the game folder and the Kiln one.
 
 ## [1.1.5] - 2026-12-14
 

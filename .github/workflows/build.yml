@@ -88,7 +88,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # the manual-install zip and the Kiln zip (EnshroudedFrameGen-<ver>-kiln.zip, native.json at its root)
+          # the manual-install zip and the Kiln zip (EnshroudedFrameGen-<ver>-kiln.zip: the mod folder, native.json at its root)
           $zip = Get-ChildItem dist/*.zip | Where-Object { $_.Name -notlike '*-kiln.zip' } | Select-Object -First 1
           $kiln = Get-ChildItem dist/*-kiln.zip | Select-Object -First 1
           if (-not $zip -or -not $kiln) { throw "expected both zips in dist/" }
@@ -103,7 +103,7 @@ jobs:
           ## Install
 
           - **Manual:** extract $($zip.Name) into the Enshrouded game folder (the folder with enshrouded.exe). See README.txt inside the zip.
-          - **Kiln:** drop $($kiln.Name) onto the Kiln launcher. Use only one of the two.
+          - **Kiln:** drop $($kiln.Name) onto the Kiln launcher. Already installed by hand: Kiln can also add that install from its list of mods found in the game folder.
 
           SHA-256 of $($zip.Name): ``$hash``
 

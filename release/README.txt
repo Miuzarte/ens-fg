@@ -39,14 +39,20 @@ Install
 No game file is changed. DLSS (version 310.9.16) is loaded from the mod folder; if the
 game itself ever ships a newer DLSS, the newer one is used.
 
+Mods\EnshroudedFrameGen also holds native.json and a second vulkan-1.dll. They are only
+for the Kiln launcher (below); the game never loads that copy.
+
 Install with Kiln
 -----------------
 If you manage your mods with the Kiln launcher, use EnshroudedFrameGen-<version>-kiln.zip
 (from the same release) instead of the steps above: drop it onto the Kiln launcher. Kiln
 then loads the mod for you and can switch it on and off per profile; nothing goes into the
-game folder. Settings and logs are in the mod's Mods\EnshroudedFrameGen folder inside
-Kiln's library.
-Use only one way: either the Kiln zip, or the files in the game folder, not both.
+game folder. Settings and logs are in the mod's folder inside Kiln's library.
+
+Already installed by hand? The manual install keeps working with Kiln as it is. Kiln also
+lists it among the mods it found in the game folder: "Add" there takes it into Kiln as one
+mod. From then on Kiln's copy runs (with its own settings file) and the files in the game
+folder are no longer used: delete vulkan-1.dll and Mods\EnshroudedFrameGen there.
 
 Kiln's in-game menu (Insert) and Kiln HUD mods keep working next to frame generation, in
 both cases. Kiln's own "DLSS preset" setting overrides this mod's DLSS Model row: leave one
@@ -113,7 +119,8 @@ Vulkan loader and writes nothing.)
 
 Troubleshooting
 ---------------
-  * Logs: Mods\EnshroudedFrameGen\ens-fg.log (the mod) and sl.log (NVIDIA Streamline).
+  * Logs: Mods\EnshroudedFrameGen\ens-fg.log (the mod) and sl.log (NVIDIA Streamline);
+    with Kiln, in the mod's folder in Kiln's library.
   * If anything the mod needs is missing or fails to start, it turns itself off and the
     game runs as without it.
   * Crash guard: if a session with the mod ended within 15 seconds of the game starting
