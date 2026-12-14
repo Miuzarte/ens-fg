@@ -1,6 +1,7 @@
 # Changelog
 
-Each release on GitHub uses the section of its version below as its release notes
+Each release on GitHub uses the sections below as its release notes: the one of its own
+version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
 ## [1.1.5] - 2026-12-14

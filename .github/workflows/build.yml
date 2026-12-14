@@ -15,6 +15,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # full history + tags: the release notes cover every version since the previous tag
+          fetch-depth: 0
 
       - name: Install Rust (x86_64-pc-windows-gnu)
         shell: pwsh
@@ -43,14 +46,31 @@ jobs:
         run: |
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           if ("v$ver" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} does not match Cargo.toml version $ver" }
-          # release notes = the CHANGELOG.md section of this version (up to the next "## [")
+          # release notes = every CHANGELOG.md section from this version down to (not including)
+          # the version of the previous release tag, so versions committed between two releases
+          # all show up; one section only when there is no earlier tag
           $lines = Get-Content CHANGELOG.md
           $start = [array]::FindIndex($lines, [Predicate[string]]{ param($l) $l -match "^## \[$([regex]::Escape($ver))\]" })
           if ($start -lt 0) { throw "CHANGELOG.md has no section '## [$ver]'" }
-          $end = $lines.Count
-          for ($i = $start + 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^## \[') { $end = $i; break } }
-          $body = ($lines[($start + 1)..($end - 1)] -join "`n").Trim()
+          $prevTag = git describe --tags --abbrev=0 --match 'v*' "${{ github.ref_name }}^" 2>$null
+          $prevVer = if ($LASTEXITCODE -eq 0 -and $prevTag) { $prevTag.Trim().TrimStart('v') } else { $null }
+          Write-Host "previous release tag: $prevTag"
+          $out = @()
+          $sections = 0
+          for ($i = $start; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^## \[([^\]]+)\]') {
+              if (($i -gt $start) -and ((-not $prevVer) -or ($Matches[1] -eq $prevVer))) { break }
+              $sections++
+              # each version under its own heading; its own ### headings one level down
+              $out += ''
+              $out += ($lines[$i] -replace '^## ', '### ')
+              continue
+            }
+            $out += ($lines[$i] -replace '^### ', '#### ')
+          }
+          $body = ($out -join "`n").Trim()
           if (-not $body) { throw "CHANGELOG.md section '## [$ver]' is empty" }
+          Write-Host "release notes: $sections version section(s)"
           Set-Content -Path release-notes.md -Value $body -Encoding utf8
 
       - name: Package (fetch + verify third-party, build, zip)
