@@ -362,7 +362,7 @@ unsafe extern "system" fn h_aa(aa: usize, value: usize) -> usize {
     type F = unsafe extern "system" fn(usize, usize) -> usize;
     // SAFETY: original Anti-Aliasing widget, original arguments; its result is returned as is.
     let r = unsafe { std::mem::transmute::<usize, F>(O_AA.load(Acquire))(aa, value) };
-    // DLAA has no sub-row of its own: the DLSS Model row goes right below Anti-Aliasing then
+    // DLAA has no sub-row of its own: the DLSS Preset row goes right below Anti-Aliasing then
     let _ = catch_unwind(|| crate::dlss::after_aa_row(aa, read_u32(value)));
     r
 }

@@ -1,10 +1,10 @@
 # ens-fg: Frame Generation for Enshrouded
 
-**EnshroudedFrameGen** adds frame generation and a DLSS model selector to Enshrouded's own
+**EnshroudedFrameGen** adds frame generation and a DLSS preset selector to Enshrouded's own
 graphics menu:
 
 - **Frame Generation**: Off / **DLSS FG** (NVIDIA, 2x–6x) / **FSR FG** (AMD FidelityFX, 2x)
-- **DLSS Model**: Auto / M / L / K / J, applied instantly
+- **DLSS Preset**: Auto / M / L / K / J, applied instantly
 - **FPS overlay** (F9): game fps / shown fps
 
 It is a proxy `vulkan-1.dll` written in Rust. No game file is modified, and deleting the
@@ -34,7 +34,7 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 | DLSS FG 2x | GeForce RTX 40 series or newer |
 | DLSS FG 3x–6x | GeForce RTX 50 series |
 | FSR FG 2x | a graphics card with a Vulkan driver (AMD / Intel untested) |
-| DLSS Model | any GeForce RTX card with DLSS or DLAA selected in the game |
+| DLSS Preset | any GeForce RTX card with DLSS or DLAA selected in the game |
 
 Developed and tested on a GeForce RTX 5080. Supports Enshrouded Steam builds 27234833 and
 25988036. If something the mod needs fails to start, it turns itself off and the game runs as
@@ -76,7 +76,7 @@ the game keeps running.
 | `src/fg/reflex.rs` | hands NVIDIA Reflex between the game and Streamline |
 | `src/fg/overlay.rs` | FPS overlay |
 | `src/game.rs` | exe hooks: camera, upscaler inputs, Frame Generation menu rows, VSync lock |
-| `src/dlss.rs` | DLSS Model row, NGX preset hints, instant re-create, NGX search path for the mod folder |
+| `src/dlss.rs` | DLSS Preset row, NGX preset hints, instant re-create, NGX search path for the mod folder |
 | `src/patch.rs` | call-site redirection, game build detection, signature search |
 | `src/layout.rs` | per game build: code addresses, byte signatures and offsets |
 | `shaders/` | `mv_convert.comp`, `overlay_blend.comp` and their compiled `.spv` (embedded at build time) |

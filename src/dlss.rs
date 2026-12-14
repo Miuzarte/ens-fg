@@ -1,4 +1,4 @@
-//! DLSS model (preset) selection: a "DLSS Model" row under the DLSS quality row (and under
+//! DLSS preset selection: a "DLSS Preset" row under the DLSS quality row (and under
 //! Anti-Aliasing when DLAA is selected) with Auto / M / L / K / J, applied instantly.
 //!
 //! How the game does it (static analysis; the addresses below are build 25988036's, the code is
@@ -49,7 +49,7 @@ static MENU_ENABLED: AtomicBool = AtomicBool::new(true);
 static READY: AtomicBool = AtomicBool::new(false);
 static MENU_ROW: AtomicBool = AtomicBool::new(false);
 /// installed nvngx_dlss.dll supports presets L/M (>= 310.5.0)
-static MODELS_OK: AtomicBool = AtomicBool::new(false);
+static PRESETS_OK: AtomicBool = AtomicBool::new(false);
 static SET_UI: AtomicUsize = AtomicUsize::new(0);
 static O_CREATE: AtomicUsize = AtomicUsize::new(0);
 static O_FRAME: AtomicUsize = AtomicUsize::new(0);
@@ -58,7 +58,7 @@ static LAST_TRIGGER: AtomicU32 = AtomicU32::new(0);
 static FRAMES: AtomicU32 = AtomicU32::new(0);
 static O_RELEASE: AtomicUsize = AtomicUsize::new(0);
 static O_EVAL: AtomicUsize = AtomicUsize::new(0);
-/// set when our model switch asked for the re-create; the next release is deferred
+/// set when our preset switch asked for the re-create; the next release is deferred
 static SWITCHING: AtomicBool = AtomicBool::new(false);
 /// DLSS evaluates seen (executor thread), used to age deferred handles
 static EVALS: AtomicU64 = AtomicU64::new(0);
@@ -76,7 +76,7 @@ pub fn read_cfg(txt: &str) {
     let get = |k: &str| txt.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == k).map(|(_, v)| v.trim().to_string());
     let p = get("dlss_preset").and_then(|v| v.parse::<u32>().ok()).filter(|v| PRESETS.iter().any(|(n, _)| n == v)).unwrap_or(0);
     REQUESTED.store(p, SeqCst);
-    MENU_ENABLED.store(get("dlss_model_menu").map(|v| v != "0").unwrap_or(true), SeqCst);
+    MENU_ENABLED.store(get("dlss_preset_menu").map(|v| v != "0").unwrap_or(true), SeqCst);
 }
 
 fn name_of(p: u32) -> &'static str {
@@ -191,7 +191,7 @@ pub(crate) fn file_version(path: &Path) -> Option<(u32, u32, u32, u32)> {
 pub fn install(build: patch::Build) {
     let (base, size, l) = (build.base, build.size, build.layout);
     if !MENU_ENABLED.load(SeqCst) {
-        log("DLSS MODEL: dlss_model_menu=0 -> DLSS left untouched");
+        log("DLSS PRESET: dlss_preset_menu=0 -> DLSS left untouched");
         return;
     }
     // DLSS is loaded from our folder (see ngx_dll_path): the game's own NGX initialisation gets
@@ -202,45 +202,45 @@ pub fn install(build: patch::Build) {
     // NGX Init: version -> [rsp+40], &FeatureCommonInfo -> [rsp+38], application id -> ecx
     match build.locate(&l.ngx_init) {
         Some(site) => match patch::install(base, size, &Hook { name: "ngx-init", site, expect: build.callee(&l.ngx_init), hook: h_ngx_init as *const () as usize, orig: &O_NGX_INIT }) {
-            Ok(()) => log("DLSS MODEL: the game's NGX initialisation will search our folder for DLSS"),
-            Err(e) => log(&format!("DLSS MODEL: {e} (DLSS still found through Streamline)")),
+            Ok(()) => log("DLSS PRESET: the game's NGX initialisation will search our folder for DLSS"),
+            Err(e) => log(&format!("DLSS PRESET: {e} (DLSS still found through Streamline)")),
         },
-        None => log("DLSS MODEL: NGX initialisation call not found on this build (DLSS still found through Streamline)"),
+        None => log("DLSS PRESET: NGX initialisation call not found on this build (DLSS still found through Streamline)"),
     }
     // the DLSS DLL that will load decides which presets exist: ours if present, else the game's
     let dll = if ours.join("nvngx_dlss.dll").exists() { ours.join("nvngx_dlss.dll") } else { game.join("nvngx_dlss.dll") };
     let ver = file_version(&dll);
     let ok = ver.map(|v| (v.0, v.1) >= (310, 5)).unwrap_or(false);
-    MODELS_OK.store(ok, SeqCst);
+    PRESETS_OK.store(ok, SeqCst);
     log(&format!(
-        "DLSS MODEL: {} version {} -> {}",
+        "DLSS PRESET: {} version {} -> {}",
         dll.display(),
         ver.map(|v| format!("{}.{}.{}.{}", v.0, v.1, v.2, v.3)).unwrap_or_else(|| "unknown".into()),
-        if ok { "presets J/K/L/M available" } else { "too old for presets L/M (needs 310.5 or newer) -> model row hidden" }
+        if ok { "presets J/K/L/M available" } else { "too old for presets L/M (needs 310.5 or newer) -> preset row hidden" }
     ));
     if !ok {
         return;
     }
     let set_ui = build.locate(&l.set_ui).and_then(patch::call_target).filter(|t| (base..base + size).contains(t));
     let Some(set_ui) = set_ui else {
-        log("DLSS MODEL: NGX SetUI helper not found on this build -> feature off");
+        log("DLSS PRESET: NGX SetUI helper not found on this build -> feature off");
         return;
     };
     let expected = build.callee(&l.set_ui);
     if expected != 0 && set_ui != expected {
-        log(&format!("DLSS MODEL: SetUI helper at {set_ui:#x}, expected {expected:#x} -> feature off"));
+        log(&format!("DLSS PRESET: SetUI helper at {set_ui:#x}, expected {expected:#x} -> feature off"));
         return;
     }
     SET_UI.store(set_ui, SeqCst);
     let inst = |name: &'static str, s: &crate::layout::Site, hook: usize, orig: &'static AtomicUsize| -> bool {
         let Some(site) = build.locate(s) else {
-            log(&format!("DLSS MODEL: {name}: code not found on this build"));
+            log(&format!("DLSS PRESET: {name}: code not found on this build"));
             return false;
         };
         match patch::install(base, size, &Hook { name, site, expect: build.callee(s), hook, orig }) {
             Ok(()) => true,
             Err(e) => {
-                log(&format!("DLSS MODEL: {e}"));
+                log(&format!("DLSS PRESET: {e}"));
                 false
             }
         }
@@ -253,7 +253,7 @@ pub fn install(build: patch::Build) {
     // away, while earlier frames may still use it on the GPU (crash 2026-12-09 18:27: "Vulkan
     // device lost" after a switch). So the release of a switch is deferred (like Streamline's
     // own DLSS plugin does) and done at a later evaluate on the same thread; without both of
-    // those hooks there is no instant switch (the model then applies at the next re-create the
+    // those hooks there is no instant switch (the preset then applies at the next re-create the
     // game does by itself, e.g. a resolution change, or the next start).
     let release_ok = inst("dlss-release", &l.release, h_release as *const () as usize, &O_RELEASE);
     let eval_ok = release_ok && inst("dlss-evaluate", &l.eval, h_eval as *const () as usize, &O_EVAL);
@@ -262,7 +262,7 @@ pub fn install(build: patch::Build) {
     let menu_ok = inst("menu-dlss-quality", &l.menu, h_menu as *const () as usize, &O_MENU);
     MENU_ROW.store(menu_ok, SeqCst);
     log(&format!(
-        "DLSS MODEL: ready (create hook, deferred release={release_ok}, instant switch={frame_ok}, menu row={menu_ok}), chosen model {}",
+        "DLSS PRESET: ready (create hook, deferred release={release_ok}, instant switch={frame_ok}, menu row={menu_ok}), chosen preset {}",
         name_of(REQUESTED.load(SeqCst))
     ));
 }
@@ -300,7 +300,7 @@ unsafe extern "system" fn h_ngx_init(id: u64, data: usize, inst: usize, pd: usiz
     // feature-info pointer, which points to a copy of the game's struct (alive for the whole call,
     // like the game's own stack copy) whose path list (also alive) starts with our folder.
     let r = unsafe { std::mem::transmute::<usize, F>(O_NGX_INIT.load(Acquire))(id, data, inst, pd, dev, gipa, gdpa, pass, ver) };
-    log(&format!("DLSS MODEL: NGX initialised by the game -> {r:#x} (1 = success), our folder as DLSS path: {use_ours}"));
+    log(&format!("DLSS PRESET: NGX initialised by the game -> {r:#x} (1 = success), our folder as DLSS path: {use_ours}"));
     r
 }
 
@@ -326,7 +326,7 @@ unsafe extern "system" fn h_create(cmd: usize, feature: usize, params: usize, ha
         let prev = APPLIED.swap(code, SeqCst);
         if prev != code {
             let what = if p == 0 { format!("Auto = {}", auto_text(class)) } else { name_of(p).to_string() };
-            log(&format!("DLSS MODEL: DLSS created with model {what}"));
+            log(&format!("DLSS PRESET: DLSS created with preset {what}"));
         }
     });
     type F = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
@@ -349,12 +349,12 @@ fn log_loaded_dlss() {
     // SAFETY: valid module handle (checked) and buffer valid for its length.
     let n = if ok != 0 && !m.is_null() { (unsafe { GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) }) as usize } else { 0 };
     if n == 0 || n >= buf.len() {
-        log("DLSS MODEL: loaded nvngx_dlss.dll: not found among loaded modules");
+        log("DLSS PRESET: loaded nvngx_dlss.dll: not found among loaded modules");
         return;
     }
     let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
     let v = file_version(&path).map(|v| format!("{}.{}.{}.{}", v.0, v.1, v.2, v.3)).unwrap_or_else(|| "?".into());
-    log(&format!("DLSS MODEL: loaded nvngx_dlss.dll = {} (version {v})", path.display()));
+    log(&format!("DLSS PRESET: loaded nvngx_dlss.dll = {} (version {v})", path.display()));
 }
 
 /// call ReleaseFeature(handle) inside the game's DLSS Initialize command.
@@ -368,7 +368,7 @@ unsafe extern "system" fn h_release(handle: usize) -> usize {
             return false; // never pile up feature memory; release normally
         }
         p.push((handle, EVALS.load(SeqCst), std::time::Instant::now()));
-        log(&format!("DLSS MODEL: old DLSS feature {handle:#x} kept alive until the GPU is done with it"));
+        log(&format!("DLSS PRESET: old DLSS feature {handle:#x} kept alive until the GPU is done with it"));
         true
     })
     .unwrap_or(false);
@@ -396,7 +396,7 @@ fn release_aged() {
         // SAFETY: the game's ReleaseFeature wrapper with a handle the game created and handed
         // to its own release (which we deferred); released exactly once, same thread.
         let r = unsafe { std::mem::transmute::<usize, F>(O_RELEASE.load(Acquire))(h) };
-        log(&format!("DLSS MODEL: old DLSS feature {h:#x} released -> {r:#x}"));
+        log(&format!("DLSS PRESET: old DLSS feature {h:#x} released -> {r:#x}"));
     }
 }
 
@@ -434,7 +434,7 @@ unsafe extern "system" fn h_frame(fb: usize, u: usize, sizes: usize, r9: usize) 
         // render thread right before the game's own function reads it.
         SWITCHING.store(true, SeqCst);
         unsafe { *((u + 0x2c) as *mut u8) = 1 };
-        log(&format!("DLSS MODEL: switching {} -> {}: DLSS is re-created next frame", name_of(applied), name_of(req)));
+        log(&format!("DLSS PRESET: switching {} -> {}: DLSS is re-created next frame", name_of(applied), name_of(req)));
     });
     type F = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
     // SAFETY: the function the site called before us, original arguments, result returned.
@@ -459,11 +459,11 @@ pub fn after_aa_row(aa_list: usize, aa_value: u32) {
 
 static LIST: OnceLock<usize> = OnceLock::new();
 // Short, plain-language help shown for the row (one line per option).
-static DESC_NEW: &[u8] = b"Auto: M (L at Ultra Performance).\nM: newest model (2nd-gen transformer), costs a little performance.\nL: newest model, made for Ultra Performance.\nK: 1st-gen transformer, faster.\nJ: like K, a little less ghosting, a little more flicker.";
-static DESC_OLD: &[u8] = b"Auto: K (recommended for RTX 20 / 30).\nK: 1st-gen transformer.\nJ: like K, a little less ghosting, a little more flicker.\nM / L: newest models, much slower on RTX 20 / 30 (no FP8).";
-static DESC_UNKNOWN: &[u8] = b"Auto: NVIDIA's default (graphics card not recognised).\nM / L: newest models (L for Ultra Performance), for RTX 40 and newer.\nK: 1st-gen transformer, recommended on RTX 20 / 30.\nJ: like K, a little less ghosting, a little more flicker.";
+static DESC_NEW: &[u8] = b"Auto: M (L at Ultra Performance).\nM: newest preset (2nd-gen transformer model), costs a little performance.\nL: newest preset, made for Ultra Performance.\nK: 1st-gen transformer model, faster.\nJ: like K, a little less ghosting, a little more flicker.";
+static DESC_OLD: &[u8] = b"Auto: K (recommended for RTX 20 / 30).\nK: 1st-gen transformer model.\nJ: like K, a little less ghosting, a little more flicker.\nM / L: newest presets, much slower on RTX 20 / 30 (no FP8).";
+static DESC_UNKNOWN: &[u8] = b"Auto: NVIDIA's default (graphics card not recognised).\nM / L: newest presets (L for Ultra Performance), for RTX 40 and newer.\nK: 1st-gen transformer model, recommended on RTX 20 / 30.\nJ: like K, a little less ghosting, a little more flicker.";
 
-/// Our "DLSS Model" list, drawn with the game's generic list widget; `src` = the row above
+/// Our "DLSS Preset" list, drawn with the game's generic list widget; `src` = the row above
 /// (its flags/enabled tail is copied so our row looks and behaves the same).
 fn draw_row(src: usize) {
     if !READY.load(Relaxed) || !MENU_ROW.load(Relaxed) {
@@ -490,7 +490,7 @@ fn draw_row(src: usize) {
             (e.add(8) as *mut crate::game::UiStr).write_unaligned(crate::game::ui_str(name));
         }
         *p.add(0xc00) = PRESETS.len() as u8;
-        (p.add(0xc08) as *mut crate::game::UiStr).write_unaligned(crate::game::ui_str(b"DLSS Model"));
+        (p.add(0xc08) as *mut crate::game::UiStr).write_unaligned(crate::game::ui_str(b"DLSS Preset"));
         let desc = match gpu_class() {
             2 => DESC_NEW,
             1 => DESC_OLD,
@@ -505,8 +505,8 @@ fn draw_row(src: usize) {
     let _ = unsafe { std::mem::transmute::<usize, W>(w)(l, &mut v) };
     if v != cur && PRESETS.iter().any(|(n, _)| *n == v) {
         REQUESTED.store(v, SeqCst);
-        crate::fg::set_ini("dlss_preset", &v.to_string(), "# DLSS model: 0 = Auto, 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)");
-        log(&format!("MENU: DLSS Model -> {}", name_of(v)));
+        crate::fg::set_ini("dlss_preset", &v.to_string(), "# DLSS preset: 0 = Auto, 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)");
+        log(&format!("MENU: DLSS Preset -> {}", name_of(v)));
     }
 }
 

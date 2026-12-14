@@ -31,6 +31,9 @@ Kiln support.
 
 ### Changed
 - The release has two zips: the usual one for the game folder and the Kiln one.
+- The "DLSS Model" row is now called "DLSS Preset": J / K / L / M are NVIDIA's DLSS presets,
+  which pick the model. The setting dlss_model_menu is now dlss_preset_menu; an existing
+  dlss_model_menu=0 is carried over.
 
 ## [1.1.5] - 2026-12-14
 

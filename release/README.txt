@@ -4,7 +4,7 @@ https://github.com/david-dorner/ens-fg
 
 Adds to Enshrouded:
   * Frame Generation: Off / DLSS FG (2x - 6x) / FSR FG (AMD FidelityFX, 2x)
-  * DLSS Model selection: Auto / M / L / K / J, applied instantly
+  * DLSS Preset selection: Auto / M / L / K / J, applied instantly
   * FPS overlay (top left): "game fps / shown fps", updated every second
 
 Frame generation works with whatever anti-aliasing / upscaler you pick in the game.
@@ -17,7 +17,7 @@ Requirements
   * DLSS FG: NVIDIA GeForce RTX 40 series or newer (3x - 6x: RTX 50 series) and a
     recent NVIDIA driver.
   * FSR FG: a graphics card with a Vulkan driver (it runs on the GPU like any shader).
-  * DLSS Model: an NVIDIA RTX card with DLSS or DLAA selected in the game.
+  * DLSS Preset: an NVIDIA RTX card with DLSS or DLAA selected in the game.
 
 Tested on: GeForce RTX 5080. AMD and Intel graphics cards are untested; on them the mod
 either offers FSR FG or, if anything it needs does not start, turns itself off and the
@@ -55,7 +55,7 @@ mod. From then on Kiln's copy runs (with its own settings file) and the files in
 folder are no longer used: delete vulkan-1.dll and Mods\EnshroudedFrameGen there.
 
 Kiln's in-game menu (Insert) and Kiln HUD mods keep working next to frame generation, in
-both cases. Kiln's own "DLSS preset" setting overrides this mod's DLSS Model row: leave one
+both cases. Kiln's own "DLSS preset" setting overrides this mod's DLSS Preset row: leave one
 of the two at its default.
 
 
@@ -70,13 +70,13 @@ Settings > Graphics:
   * VSync: DLSS FG on Vulkan does not support VSync, so while DLSS FG is selected the
     mod switches VSync off and greys it out. It is switched back on when you leave
     DLSS FG. FSR FG keeps your VSync setting.
-  * "DLSS Model" (below the DLSS quality row; with DLAA below Anti-Aliasing):
-      Auto - recommended: picks the model for your card
+  * "DLSS Preset" (below the DLSS quality row; with DLAA below Anti-Aliasing):
+      Auto - recommended: picks the preset for your card
                RTX 40 series and newer: M (L at Ultra Performance)
                RTX 20 / 30 series:      K
-      M    - newest model (2nd-gen transformer), costs a little performance
-      L    - newest model, made for Ultra Performance
-      K    - 1st-gen transformer, faster; best choice on RTX 20 / 30
+      M    - newest preset (2nd-gen transformer model), costs a little performance
+      L    - newest preset, made for Ultra Performance
+      K    - 1st-gen transformer model, faster; best choice on RTX 20 / 30
       J    - like K, a little less ghosting, a little more flicker
     M and L are much slower on RTX 20 / 30 (these cards lack FP8 support).
     Changes apply immediately.
@@ -102,11 +102,11 @@ Settings file
 -------------
 Mods\EnshroudedFrameGen\ens-fg.ini is created on the first start; every setting has a
 comment above it. The menu and hotkeys write to it. Useful ones:
-  enabled=0          the whole mod off (the game runs as without it)
-  fsr=0              no FSR FG; the AMD DLLs are never loaded
-  dlssg=0            no DLSS FG
-  dlss_model_menu=0  no DLSS Model row; DLSS is left untouched
-  verbose=1          detailed logs for troubleshooting
+  enabled=0           the whole mod off (the game runs as without it)
+  fsr=0               no FSR FG; the AMD DLLs are never loaded
+  dlssg=0             no DLSS FG
+  dlss_preset_menu=0  no DLSS Preset row; DLSS is left untouched
+  verbose=1           detailed logs for troubleshooting
 
 
 Uninstall
@@ -127,7 +127,7 @@ Troubleshooting
     its graphics, the next start runs without the mod once and leaves the note file
     ens-fg.crashed in the mod folder (ignore_crash_guard=1 disables this).
   * Game updates: the mod finds the game code it hooks by byte signatures. If an update
-    changes that code, the affected feature (menu rows, frame generation, DLSS Model)
+    changes that code, the affected feature (menu rows, frame generation, DLSS Preset)
     stays off and ens-fg.log says which one; the game itself keeps working.
   * Steam "Verify integrity of game files" may delete vulkan-1.dll; extract it again.
   * Frame Generation row missing: check ens-fg.log, e.g. for "CRASH GUARD" or a missing

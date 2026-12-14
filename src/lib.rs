@@ -1,6 +1,6 @@
 //! EnshroudedFrameGen: a proxy `vulkan-1.dll` that adds frame generation to Enshrouded (NVIDIA
 //! DLSS Frame Generation 2x-6x through NVIDIA Streamline, or AMD FSR Frame Generation 2x through
-//! the FidelityFX SDK), a DLSS model selector and an FPS overlay.
+//! the FidelityFX SDK), a DLSS preset selector and an FPS overlay.
 //!
 //! The game does `LoadLibraryW("vulkan-1.dll")`, takes ONLY `vkGetInstanceProcAddr` from it
 //! and resolves everything else through that. So this DLL, placed next to enshrouded.exe:
@@ -26,7 +26,7 @@
 //!
 //! Modules: exports (forwarded loader exports), fg (frame generation: DLSS FG through Streamline;
 //! fg/fsr = FSR FG through FidelityFX, fg/hud = HUD-less inputs, fg/overlay = FPS overlay,
-//! fg/gpu = small Vulkan helpers), game (exe hooks + menu rows), dlss (DLSS model selection),
+//! fg/gpu = small Vulkan helpers), game (exe hooks + menu rows), dlss (DLSS preset selection),
 //! patch (call-site redirection + signatures).
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
@@ -119,7 +119,7 @@ fn writable(addr: usize, len: usize) -> bool {
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
 const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
 
-const VERSION: &str = concat!("EnshroudedFrameGen ", env!("CARGO_PKG_VERSION"), " (DLSS FG 2x-6x, FSR FG 2x, DLSS model selection, FPS overlay)");
+const VERSION: &str = concat!("EnshroudedFrameGen ", env!("CARGO_PKG_VERSION"), " (DLSS FG 2x-6x, FSR FG 2x, DLSS preset selection, FPS overlay)");
 
 // ------------------------------------------------------------------ logging
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
@@ -274,8 +274,8 @@ const INI_KEYS: [(&str, &str, &str); 15] = [
     ("fg_hotkey", "79", "# frame generation on/off key, hex virtual-key code (79 = F10)"),
     ("overlay", "0", "# FPS overlay top-left: game fps / shown fps (1 = shown)"),
     ("overlay_hotkey", "78", "# FPS overlay key, hex virtual-key code (78 = F9)"),
-    ("dlss_preset", "0", "# DLSS model: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
-    ("dlss_model_menu", "1", "# dlss_model_menu=0 hides the DLSS Model row and leaves DLSS completely untouched"),
+    ("dlss_preset", "0", "# DLSS preset: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
+    ("dlss_preset_menu", "1", "# dlss_preset_menu=0 hides the DLSS Preset row and leaves DLSS completely untouched"),
     ("dlssg", "1", "# dlssg=0 does not load DLSS Frame Generation at all"),
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
@@ -293,9 +293,17 @@ fn read_cfg(fg: &Path) -> Cfg {
     }
     // ini files from before FSR: fg_mode 2..6 meant DLSS FG on
     let old_mode_on = txt.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == "fg_mode").map(|(_, v)| v.trim().trim_end_matches(['x', 'X']).parse::<u32>().map(|m| m >= 2).unwrap_or(false)).unwrap_or(false);
+    // ini files from before 1.2.0: the row was called "DLSS Model" (dlss_model_menu)
+    let old_preset_menu_off = txt.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == "dlss_model_menu").is_some_and(|(_, v)| v.trim() == "0");
     for (k, v, c) in INI_KEYS {
         if !has(&txt, k) {
-            let v = if k == "fg_backend" && old_mode_on { "1" } else { v };
+            let v = if k == "fg_backend" && old_mode_on {
+                "1"
+            } else if k == "dlss_preset_menu" && old_preset_menu_off {
+                "0"
+            } else {
+                v
+            };
             add.push_str(&format!("{c}\r\n{k}={v}\r\n"));
         }
     }
@@ -531,7 +539,7 @@ fn state() -> &'static State {
                     let _ = std::fs::write(&sentinel, b"Streamline active; removed 15 s after the game created its Vulkan device\r\n");
                     let _ = SENTINEL.set(sentinel.clone());
                     log("Streamline active: the game now resolves Vulkan through sl.interposer");
-                    // menu rows, frame inputs and DLSS model hooks (each feature checks its own switch)
+                    // menu rows, frame inputs and DLSS preset hooks (each feature checks its own switch)
                     game::install();
                     st
                 }
