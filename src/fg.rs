@@ -1505,6 +1505,7 @@ unsafe extern "system" fn w_create_image(dev: usize, ci: *const c_void, alloc: *
 
 unsafe extern "system" fn w_destroy_image(dev: usize, img: u64, alloc: *const c_void) {
     let _ = catch_unwind(|| overlay::on_destroy_image(img));
+    forget_texture(img);
     let _ = catch_unwind(|| {
         if let Ok(mut g) = IMAGES.lock() {
             if let Some(m) = g.as_mut() {
@@ -2021,6 +2022,20 @@ pub fn push_inputs(i: Inputs) {
         }
     }
 }
+/// The game destroyed this image or view: queued inputs that use it are dropped, so a stale
+/// handle never reaches Streamline, FidelityFX or a descriptor write.
+pub(crate) fn forget_texture(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    let _ = catch_unwind(|| {
+        if let Ok(mut q) = QUEUE.lock() {
+            q.retain(|i| ![i.depth.img, i.depth.view, i.mv.img, i.mv.view].contains(&handle));
+        }
+        fsr::forget_texture(handle);
+    });
+}
+
 pub fn note_input_problem(what: &str) {
     let n = INPUT_PROBLEMS.fetch_add(1, Relaxed);
     if n < 5 || n % 1000 == 0 {

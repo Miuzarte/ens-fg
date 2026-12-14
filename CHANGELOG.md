@@ -3,6 +3,27 @@
 Each release on GitHub uses the section of its version below as its release notes
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.1.4] - 2026-12-14
+
+FSR FG fixes (from a review against the FidelityFX SDK 2.4.0 sources).
+
+### Fixed
+- If FidelityFX failed partway through creating its swap-chain, its real swap-chain was
+  destroyed before the fallback swap-chain was created, which could leave the window blocked
+  (frozen picture). It is now kept and handed over to the fallback.
+- Frame-generation inputs (depth, motion vectors) queued for a later frame are dropped when the
+  game destroys those images, for example on a render scale or quality change. Before, a
+  leftover could hand FidelityFX or Streamline an image that no longer existed.
+- FidelityFX's "surface lost" from acquire is passed to the game as "out of date", which the
+  game handles by re-creating its swap-chain.
+- The game's per-swap-chain present results are now filled in with FSR FG (FidelityFX leaves
+  them untouched).
+
+### Added
+- The log shows once which present extensions the game passes and FidelityFX does not take,
+  and how often frame generation switched on and off (each switch makes FidelityFX wait for
+  the GPU).
+
 ## [1.1.3] - 2026-12-14
 
 Swap-chain safety (from a full review of how the mod creates, replaces and destroys

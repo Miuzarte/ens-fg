@@ -946,9 +946,17 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
         for l in &lines {
             log(&format!("FSR:   FidelityFX Vulkan call: {l}"));
         }
-        // a real swap-chain FidelityFX left behind would block the window for the fallback
+        // a real swap-chain FidelityFX left behind holds the window: the first one is handed over
+        // to the fallback (its oldSwapchain, see take_retired), any other one is destroyed
         let left = REC_LIVE.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
         for h in left {
+            if let Ok(mut g) = RETIRED.lock() {
+                if g.is_none() {
+                    *g = Some((dev, h));
+                    log(&format!("FSR: the real swap-chain {h:#x} FidelityFX left behind is kept: the fallback takes the window over from it"));
+                    continue;
+                }
+            }
             log(&format!("FSR: destroying the real swap-chain {h:#x} FidelityFX left behind"));
             type FD = unsafe extern "system" fn(usize, u64, *const c_void);
             let d = R_DESTROY_SC.load(SeqCst);
@@ -971,11 +979,14 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     if rq != 0 || [fs.destroy, fs.get_images, fs.acquire, fs.present].contains(&0) {
         log(&format!("FSR: swap-chain functions query -> {rq} ({:#x} {:#x} {:#x} {:#x})", fs.destroy, fs.get_images, fs.acquire, fs.present));
         let mut c = sc_ctx;
+        // its real swap-chain already took the window over: kept for the fallback (KEEP_REAL)
+        KEEP_REAL.store(true, SeqCst);
         // SAFETY: context created above; the swap-chain is destroyed through its own function.
         unsafe { (f.destroy)(&mut c, 0) };
         if fs.destroy != 0 {
             vk!(fs.destroy, fn(usize, u64, usize, usize), dev, sc, 0, 0);
         }
+        KEEP_REAL.store(false, SeqCst);
         return None;
     }
     // frame generation context
@@ -997,9 +1008,12 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     log(&format!("FSR: frame generation context -> {r} (ctx {fg_ctx:#x}, HDR={hdr_cs}, hud-less={hudless})"));
     if r != 0 || fg_ctx == 0 {
         let mut c = sc_ctx;
+        // its real swap-chain already took the window over: kept for the fallback (KEEP_REAL)
+        KEEP_REAL.store(true, SeqCst);
         // SAFETY: as above.
         unsafe { (f.destroy)(&mut c, 0) };
         vk!(fs.destroy, fn(usize, u64, usize, usize), dev, sc, 0, 0);
+        KEEP_REAL.store(false, SeqCst);
         return None;
     }
     FG_CTX.store(fg_ctx, SeqCst);
@@ -1091,7 +1105,10 @@ pub fn get_images(dev: usize, sc: u64, count: *mut u32, images: *mut u64) -> Opt
 pub fn acquire(dev: usize, sc: u64, timeout: u64, sem: u64, fence: u64, idx: *mut u32) -> Option<i32> {
     let f = CHAIN.lock().ok()?.as_ref().filter(|c| c.handle == sc).map(|c| c.f.acquire)?;
     // not under the lock: acquire may block until an image is free
-    Some(vk!(f, fn(usize, u64, u64, u64, u64, *mut u32) -> i32, dev, sc, timeout, sem, fence, idx))
+    let r = vk!(f, fn(usize, u64, u64, u64, u64, *mut u32) -> i32, dev, sc, timeout, sem, fence, idx);
+    // FidelityFX can report SURFACE_LOST for its own reasons; the game re-creates its swap-chain
+    // on OUT_OF_DATE, while SURFACE_LOST would make it rebuild the whole surface
+    Some(if r == -1_000_000_000 { VK_ERROR_OUT_OF_DATE_KHR } else { r })
 }
 /// The game's last VkHdrMetadataEXT (0x40 bytes), whichever swap-chain it was set on.
 static HDR_META: Mutex<Option<[u8; 0x40]>> = Mutex::new(None);
@@ -1139,6 +1156,15 @@ struct FrameInput {
     mv_layout: u32,
 }
 static INPUT: Mutex<Option<FrameInput>> = Mutex::new(None);
+
+/// The game destroyed this image or view: a stashed input that uses it must never be used.
+pub fn forget_texture(handle: u64) {
+    if let Ok(mut g) = INPUT.lock() {
+        if g.as_ref().is_some_and(|f| [f.inp.depth.img, f.inp.depth.view, f.inp.mv.img, f.inp.mv.view].contains(&handle)) {
+            *g = None;
+        }
+    }
+}
 
 /// This frame's inputs (from the upscaler hook, consumed at present).
 pub fn stash(inp: Inputs, depth_fmt: u32, depth_layout: u32, mv_layout: u32) {
@@ -1276,6 +1302,16 @@ pub fn present(queue: usize, info: *const c_void, sc: u64) -> Option<i32> {
     if !safe_read(info as usize, pb) {
         return Some(-3); // VK_ERROR_INITIALIZATION_FAILED: unreadable present info (never expected)
     }
+    // what FidelityFX does not get (logged once): a present fence (1000275001) would never be
+    // signalled
+    static PNEXT_LOGGED: AtomicBool = AtomicBool::new(false);
+    if pi[1] != 0 && !PNEXT_LOGGED.swap(true, Relaxed) {
+        let types = super::realsc::pnext_types(pi[1]);
+        log(&format!(
+            "FSR: the game's present pNext {types:?} is left out (FidelityFX does not take it){}",
+            if types.contains(&1_000_275_001) { " - WARNING: it includes a present fence" } else { "" }
+        ));
+    }
     pi[1] = 0;
     let nwait = (pi[2] & 0xffff_ffff) as usize;
     let mut wait = vec![0u64; nwait.min(16)];
@@ -1304,6 +1340,18 @@ pub fn present(queue: usize, info: *const c_void, sc: u64) -> Option<i32> {
     } else {
         FfxRes::default()
     };
+    // every switch of frameGenerationEnabled makes FidelityFX wait for the GPU: count them
+    static LAST_GEN: AtomicBool = AtomicBool::new(false);
+    static FLIPS: AtomicU32 = AtomicU32::new(0);
+    if LAST_GEN.swap(generate, Relaxed) != generate {
+        FLIPS.fetch_add(1, Relaxed);
+    }
+    if c.frame_id % 3600 == 0 {
+        let n = FLIPS.swap(0, Relaxed);
+        if n > 0 {
+            log(&format!("FSR: frame generation switched on/off {n} time(s) in the last 3600 frames"));
+        }
+    }
     let rc = configure(f, c, generate, hudless);
     if rc != 0 {
         note_error("ffxConfigure(frame generation)", rc);
@@ -1318,6 +1366,14 @@ pub fn present(queue: usize, info: *const c_void, sc: u64) -> Option<i32> {
         pi[3] = sem_arr.as_ptr() as u64;
     }
     let r = vk!(c.f.present, fn(usize, *const u64) -> i32, queue, pi.as_ptr());
+    // VkPresentInfoKHR pResults @0x38 (one per swap-chain): FidelityFX never fills it
+    let (count, results) = ((pi[4] & 0xffff_ffff) as usize, pi[7] as usize);
+    if results != 0 && count > 0 && count <= 16 && crate::writable(results, count * 4) {
+        for k in 0..count {
+            // SAFETY: the game's pResults array, checked writable for `count` VkResults.
+            unsafe { ((results + k * 4) as *mut i32).write_unaligned(r) };
+        }
+    }
     if c.f.last_count != 0 {
         let n = vk!(c.f.last_count, fn(u64) -> u64, sc);
         SHOWN.store((n.saturating_sub(c.last_count)).min(8) as u32, Relaxed);

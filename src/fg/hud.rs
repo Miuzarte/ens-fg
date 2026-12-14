@@ -170,6 +170,8 @@ unsafe extern "system" fn w_destroy_view(dev: usize, view: u64, alloc: *const c_
             }
         })
     });
+    // frame-generation inputs queued with this view are dropped too
+    super::forget_texture(view);
     type F = unsafe extern "system" fn(usize, u64, *const c_void);
     // SAFETY: Streamline's vkDestroyImageView, original arguments.
     unsafe { std::mem::transmute::<usize, F>(horig(H_DESTROY_VIEW))(dev, view, alloc) }
