@@ -373,6 +373,10 @@ struct Frame {
     hud_res: [Resource; 2],
     hud_frame: u64,
     tags_set: u64,
+    /// DLSSGOptions flags last sent to Streamline (re-sent when they change)
+    sent_flags: u32,
+    /// Streamline reported a DLSS-G error status this many times
+    status_errors: u32,
 }
 // SAFETY: plain data; raw pointers inside are never dereferenced by us.
 unsafe impl Send for Frame {}
@@ -386,6 +390,10 @@ static SWAP_FMT: AtomicU32 = AtomicU32::new(0);
 fn with_frame<R>(f: impl FnOnce(&mut Frame, &Sl) -> R) -> Option<R> {
     let s = sl()?;
     let mut g = FRAME.lock().ok()?;
+    // Streamline may have been shut down while this thread waited for the lock
+    if SL_DOWN.load(SeqCst) {
+        return None;
+    }
     let fr = g.get_or_insert_with(|| Frame { last_backend: cfg().start_backend.max(1), ..Default::default() });
     if fr.dead {
         return None;
@@ -423,15 +431,25 @@ fn note_err(fr: &mut Frame, what: &str, r: i32) {
     }
 }
 
+/// DLSSGOptions flags for this frame: menu detection only while the UI buffer is tagged.
+fn wanted_flags(fr: &Frame) -> u32 {
+    if fr.hud_frame + 2 >= fr.n && fr.hud_frame > 0 {
+        FLAG_MENU_DETECTION
+    } else {
+        0
+    }
+}
+
 fn set_mode_raw(fr: &mut Frame, frames: u32) {
     let on = frames > 0;
     let Some(s) = sl() else { return };
     let Some(f) = s.dlssg_set else { return };
+    let flags = wanted_flags(fr);
     let o = DlssgOptions {
         b: base(G_DLSSG_OPT, 5),
         mode: on as u32,
         num_frames: frames.max(1),
-        flags: if fr.hud_frame + 2 >= fr.n && fr.hud_frame > 0 { FLAG_MENU_DETECTION } else { 0 },
+        flags,
         dyn_w: 0,
         dyn_h: 0,
         num_back_buffers: 0,
@@ -457,6 +475,7 @@ fn set_mode_raw(fr: &mut Frame, frames: u32) {
     log(&format!("FG: slDLSSGSetOptions(mode={}, generated frames {frames}) -> {r} at frame {}", if on { "ON" } else { "off" }, fr.n));
     if r == 0 {
         fr.cur_frames = frames;
+        fr.sent_flags = flags;
         if on {
             fr.state_check_in = 30;
         }
@@ -475,6 +494,46 @@ fn log_state(fr: &Frame, s: &Sl) {
         "FG: state rc={r} status={:#x} presented/frame={} max={} minWH={} vram={}MB vsyncOK={} (frame {})",
         st.status, st.frames_presented, st.frames_max, st.min_wh, st.vram >> 20, st.vsync_ok, fr.n
     ));
+}
+
+/// DLSS-G reports an error, or the swap-chain is below its minimum size: (status, min size).
+/// None = fine (or not known).
+fn dlssg_problem(s: &Sl) -> Option<(u32, u32)> {
+    let f = s.dlssg_state?;
+    // SAFETY: zeroed POD with header filled; SL writes into it.
+    let mut st: DlssgState = unsafe { std::mem::zeroed() };
+    st.b = base(G_DLSSG_STATE, 4);
+    let r = in_sl(|| unsafe { f(&VP, &mut st, std::ptr::null()) });
+    if r != 0 {
+        return None;
+    }
+    let small = swap_size().is_some_and(|(w, h)| st.min_wh > 0 && w.min(h) < st.min_wh);
+    (st.status != 0 || small).then_some((st.status, st.min_wh))
+}
+
+/// The window is about to change (the driver said the swap-chain no longer fits it): DLSS-G
+/// goes off now, before the game re-creates the swap-chain (DLSS-G guide: off before any resize,
+/// minimise or fullscreen change), and stays off until the new swap-chain is settled.
+fn pause_for_window(why: &str, suboptimal: bool) {
+    // SUBOPTIMAL alone does not force a re-create: a game that keeps presenting through it would
+    // otherwise never get frame generation back. Paused at most once per 300 frames for it.
+    static LAST_SUBOPTIMAL: AtomicU64 = AtomicU64::new(0);
+    let _ = catch_unwind(|| {
+        with_frame(|fr, _| {
+            if suboptimal {
+                let last = LAST_SUBOPTIMAL.load(Relaxed);
+                if last != 0 && fr.n < last + 300 {
+                    return;
+                }
+                LAST_SUBOPTIMAL.store(fr.n.max(1), Relaxed);
+            }
+            if fr.cur_frames > 0 {
+                log(&format!("FG: {why} -> frame generation off until the swap-chain is re-created"));
+                set_mode_raw(fr, 0);
+            }
+            fr.resume_wait = fr.resume_wait.max(30);
+        })
+    });
 }
 
 /// Frames Streamline presented since the last call (once per game frame -> per frame).
@@ -720,13 +779,33 @@ fn pre_present() {
             return;
         }
         begin_render_markers(fr, s);
-        let queued = QUEUE.lock().ok().and_then(|mut q| q.pop_front());
+        // the upscaler runs on this thread before this present, so everything queued belongs to
+        // this frame: its first (main) view is used and the rest dropped. Consuming only one per
+        // present let a single extra entry put every later frame one frame behind for good
+        // (previous frame's camera with this frame's depth / motion vectors).
+        let queued = QUEUE.lock().ok().and_then(|mut q| {
+            let first = q.pop_front();
+            if !q.is_empty() {
+                static EXTRA: AtomicU32 = AtomicU32::new(0);
+                let n = EXTRA.fetch_add(1, Relaxed);
+                if n < 5 || n % 1000 == 0 {
+                    log(&format!("FG: {} more upscaler input(s) this frame ignored (only the first is used; #{})", q.len(), n + 1));
+                }
+                q.clear();
+            }
+            first
+        });
         if let Some(inp) = queued {
             if fsr::active() {
                 fsr_stash(fr, &inp);
             } else {
                 submit(fr, s, &inp, 0, "upscaler hook");
             }
+        }
+        // hud-less / UI were tagged before but not for this frame (HUD replay missed, SDR, HUD
+        // separation off): set them to null so Streamline never reads an older UI image
+        if !fsr::active() && fr.hud_frame > 0 && fr.hud_frame != fr.n {
+            null_hud_tags(fr, s);
         }
         marker(fr, s, PCL_RENDER_END);
         // hotkey (edge), only while the game window has focus
@@ -795,6 +874,27 @@ fn pre_present() {
                 log(&format!("FG: auto-off (input streak {}, swap-chain wait {})", fr.eval_streak, fr.resume_wait));
             }
             set_mode_raw(fr, should);
+        }
+        // menu detection needs the UI buffer: the flags follow whether it is tagged
+        if fr.cur_frames > 0 && wanted_flags(fr) != fr.sent_flags {
+            let n = fr.cur_frames;
+            set_mode_raw(fr, n);
+        }
+        // DLSS-G guide: a status other than OK (or a swap-chain below its minimum size) means
+        // DLSS-G must be off. Checked every 60 frames once it has run 30 frames; off for 600.
+        if fr.cur_frames > 0 && fr.state_check_in == 0 && fr.n % 60 == 0 {
+            if let Some((status, min_wh)) = dlssg_problem(s) {
+                fr.status_errors += 1;
+                if fr.status_errors <= 10 || fr.status_errors % 100 == 0 {
+                    log(&format!(
+                        "FG: Streamline reports DLSS-G status {status:#x} (minimum size {min_wh}, swap-chain {:?}) -> frame generation off for 600 frames (#{})",
+                        swap_size(),
+                        fr.status_errors
+                    ));
+                }
+                set_mode_raw(fr, 0);
+                fr.resume_wait = 600;
+            }
         }
         if fr.cur_frames > 0 && fr.state_check_in > 0 {
             fr.state_check_in -= 1;
@@ -1159,6 +1259,7 @@ unsafe extern "system" fn w_present(queue: usize, info: *const c_void) -> i32 {
         unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(orig(W_PRESENT))(queue, info) }
     };
     let _ = catch_unwind(post_present);
+    note_window_change("vkQueuePresentKHR", r);
     r
 }
 
@@ -1253,9 +1354,21 @@ unsafe extern "system" fn w_acquire(dev: usize, sc: u64, timeout: u64, sem: u64,
     // VK_SUBOPTIMAL_KHR is a success code (the image IS acquired): the game renders and presents
     // this frame normally, then re-creates its swap-chain (0x140fae035)
     if r == 0 && catch_unwind(switch_wanted).unwrap_or(false) {
+        pause_for_window("swap-chain re-creation requested for a backend switch", false);
         return VK_SUBOPTIMAL_KHR;
     }
+    note_window_change("vkAcquireNextImageKHR", r);
     r
+}
+
+/// Acquire / present said the swap-chain no longer fits the window (resize, minimise,
+/// fullscreen change): DLSS-G off before the game re-creates it.
+fn note_window_change(what: &str, r: i32) {
+    if r == VK_ERROR_OUT_OF_DATE_KHR {
+        pause_for_window(&format!("{what}: out of date"), false);
+    } else if r == VK_SUBOPTIMAL_KHR {
+        pause_for_window(&format!("{what}: suboptimal"), true);
+    }
 }
 
 unsafe extern "system" fn w_get_images(dev: usize, sc: u64, count: *mut u32, images: *mut u64) -> i32 {
@@ -1962,11 +2075,26 @@ fn tag_hud(cmd: usize, hudless: (u64, u64), ui_img: u64, ui_view: u64, w: u32, h
             reserved: 0,
         };
         let (ui_usage, ui_flags) = ui_info.map(|i| (i.usage, i.flags)).unwrap_or((0x01 | 0x04 | 0x08 | 0x10, 0));
+        // the UI buffer must have the back buffer's size (DLSS-G checklist); in the frames around
+        // a resize it may not: then it is left out (null) rather than read out of bounds
+        let ui_fits = ui_info.is_none_or(|i| i.w == w && i.h == h);
+        if !ui_fits {
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Relaxed) < 5 {
+                log(&format!("FG-HUD: UI image {:?} does not match the swap-chain {w}x{h} -> UI not tagged this frame", ui_info.map(|i| (i.w, i.h))));
+            }
+        }
         fr.hud_res = [res(hudless.0, hudless.1, 1, 64, 0x01 | 0x04 | 0x08, 0), res(ui_img, ui_view, 5, 37, ui_usage, ui_flags)];
         let ext = [0, 0, w, h];
         let tags = [
             ResourceTag { b: base(G_TAG, 1), resource: &fr.hud_res[0], ty: BUF_HUDLESS, lifecycle: LIFE_VALID_UNTIL_PRESENT, extent: ext },
-            ResourceTag { b: base(G_TAG, 1), resource: &fr.hud_res[1], ty: BUF_UI, lifecycle: LIFE_VALID_UNTIL_PRESENT, extent: ext },
+            ResourceTag {
+                b: base(G_TAG, 1),
+                resource: if ui_fits { &fr.hud_res[1] } else { std::ptr::null() },
+                ty: BUF_UI,
+                lifecycle: LIFE_VALID_UNTIL_PRESENT,
+                extent: if ui_fits { ext } else { [0; 4] },
+            },
         ];
         // SAFETY: documented signature; tags/resources live in `fr` (static) past the call.
         let rc = in_sl(|| unsafe { (s.set_tag)(fr.token, &VP, tags.as_ptr(), 2, cmd) });
@@ -1979,6 +2107,26 @@ fn tag_hud(cmd: usize, hudless: (u64, u64), ui_img: u64, ui_view: u64, w: u32, h
             fr.hud_frame = fr.n.max(1);
         }
     });
+}
+
+/// Sets the hud-less and UI tags of this frame to null (DLSS-G guide: tags whose resources are
+/// not valid must be null).
+fn null_hud_tags(fr: &mut Frame, s: &Sl) {
+    // Streamline refused null tags once: not tried again (would count as errors every frame)
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    if REFUSED.load(Relaxed) || !ensure_token(fr, s) {
+        return;
+    }
+    let tags = [
+        ResourceTag { b: base(G_TAG, 1), resource: std::ptr::null(), ty: BUF_HUDLESS, lifecycle: LIFE_VALID_UNTIL_PRESENT, extent: [0; 4] },
+        ResourceTag { b: base(G_TAG, 1), resource: std::ptr::null(), ty: BUF_UI, lifecycle: LIFE_VALID_UNTIL_PRESENT, extent: [0; 4] },
+    ];
+    // SAFETY: documented signature; a null resource clears the tag; the tags outlive the call.
+    let rc = in_sl(|| unsafe { (s.set_tag)(fr.token, &VP, tags.as_ptr(), 2, 0) });
+    if rc != 0 {
+        REFUSED.store(true, Relaxed);
+        log(&format!("FG: slSetTagForFrame(null hud-less/UI) -> {rc}: Streamline refuses null tags, not tried again"));
+    }
 }
 
 /// One texture as Streamline needs it.

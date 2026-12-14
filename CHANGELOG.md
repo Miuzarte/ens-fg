@@ -3,6 +3,27 @@
 Each release on GitHub uses the section of its version below as its release notes
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.1.5] - 2026-12-14
+
+DLSS FG fixes (from a review against NVIDIA's Streamline DLSS-G programming guide and
+checklists).
+
+### Fixed
+- DLSS FG is now switched off as soon as the driver reports that the swap-chain no longer fits
+  the window (resize, minimise, fullscreen change), before the game re-creates it, as NVIDIA's
+  guide asks. Before, it was only switched off during the re-creation itself.
+- DLSS FG is switched off (for about 10 seconds, then tried again) when Streamline reports an
+  error state or the window is below DLSS-G's minimum size. Before, the state was only logged.
+- Frame-generation inputs could fall one frame behind for good after a single frame with two
+  upscaler calls (previous frame's camera with this frame's depth and motion vectors: smearing).
+  Each present now uses its own frame's input.
+- The HUD-less and UI images are set to "none" for frames where they were not prepared,
+  so Streamline never reads an older UI image. Menu detection is switched on and off with them.
+- The UI image is left out for a frame if its size does not match the window (frames around a
+  resize), instead of letting Streamline read past its edge.
+- A thread waiting for the frame lock while the game shut Streamline down could still call into
+  Streamline afterwards.
+
 ## [1.1.4] - 2026-12-14
 
 FSR FG fixes (from a review against the FidelityFX SDK 2.4.0 sources).
