@@ -69,10 +69,11 @@ fn decode_jump(b: &[u8; 16], a: usize) -> Option<usize> {
     }
 }
 
-/// Follows the jump stubs from `start` (at most 8) to the code they lead to: returns that address
-/// and every address passed (all in committed executable memory). Stops at the exe, at the first
-/// non-jump instruction, or when a hop leaves executable memory (None).
-fn follow(start: usize, exe: (usize, usize)) -> Option<(usize, Vec<usize>)> {
+/// Follows jumps from `start` (at most 8 hops; the forms of `decode_jump`) to the first
+/// instruction that is not a jump, or to `stop` (the expected game function; 0 = none): returns
+/// that address and every address passed, all in committed executable memory (None otherwise,
+/// or on a loop). Jumps inside the exe are followed too (another mod's code cave there).
+fn follow(start: usize, stop: usize) -> Option<(usize, Vec<usize>)> {
     let mut a = start;
     let mut hops = Vec::new();
     for _ in 0..8 {
@@ -80,24 +81,29 @@ fn follow(start: usize, exe: (usize, usize)) -> Option<(usize, Vec<usize>)> {
             return None;
         }
         hops.push(a);
-        if (exe.0..exe.0 + exe.1).contains(&a) {
+        if a == stop {
             return Some((a, hops));
         }
-        let mut b = [0u8; 16];
-        // the readable part of a stub is all we need; a short read leaves zeros (no jump form)
-        if !safe_read(a, &mut b) {
-            b = [0u8; 16];
-            if !safe_read(a, &mut b[..8]) {
-                return None;
-            }
-        }
-        match decode_jump(&b, a) {
+        match jump_at(a) {
             Some(next) if !hops.contains(&next) => a = next,
             Some(_) => return None, // a loop
             None => return Some((a, hops)),
         }
     }
     None
+}
+
+/// The destination of a jump at `a`, None if `a` holds no jump (or cannot be read).
+fn jump_at(a: usize) -> Option<usize> {
+    let mut b = [0u8; 16];
+    // the readable part of a stub is all we need; a short read leaves zeros (no jump form)
+    if !safe_read(a, &mut b) {
+        b = [0u8; 16];
+        if !safe_read(a, &mut b[..8]) {
+            return None;
+        }
+    }
+    decode_jump(&b, a)
 }
 
 pub fn image() -> Option<(usize, usize)> {
@@ -224,10 +230,48 @@ fn text_copy(base: usize) -> Option<&'static (usize, Vec<u8>)> {
     .as_ref()
 }
 
-/// Address of the single match of `s` in .text (None if absent or ambiguous).
+/// Address of the single match of `s` in .text (None if absent or ambiguous): in memory first;
+/// then in the exe file on disk, for code another mod patched in memory (an inline hook or jump
+/// inside a signature). The caller still checks the live instruction at the address.
 pub fn find_unique(base: usize, s: &Sig) -> Option<usize> {
-    let (start, t) = text_copy(base)?;
-    find_in(t, s).map(|o| start + o)
+    let live = text_copy(base).and_then(|(start, t)| find_in(t, s).map(|o| start + o));
+    live.or_else(|| disk_text(base).and_then(|(start, t)| find_in(t, s).map(|o| start + o)))
+}
+
+/// .text of the exe FILE (unpatched by anyone), mapped to its address in memory; read once.
+static DISK_TEXT: OnceLock<Option<(usize, Vec<u8>)>> = OnceLock::new();
+fn disk_text(base: usize) -> Option<&'static (usize, Vec<u8>)> {
+    DISK_TEXT
+        .get_or_init(|| {
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: null = the exe; buffer valid for its length.
+            let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n == 0 || n >= buf.len() {
+                return None;
+            }
+            let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+            let f = std::fs::read(&path).ok()?;
+            let u16_at = |o: usize| f.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+            let u32_at = |o: usize| f.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let lfanew = u32_at(0x3c)? as usize;
+            if u32_at(lfanew)? != 0x4550 {
+                return None;
+            }
+            let nsec = u16_at(lfanew + 6)? as usize;
+            let optsz = u16_at(lfanew + 20)? as usize;
+            for i in 0..nsec.min(32) {
+                let o = lfanew + 24 + optsz + i * 40;
+                if f.get(o..o + 6)? == b".text\0" {
+                    let (vs, va, rs, ra) = (u32_at(o + 8)? as usize, u32_at(o + 12)? as usize, u32_at(o + 16)? as usize, u32_at(o + 20)? as usize);
+                    let len = vs.min(rs);
+                    let data = f.get(ra..ra + len)?.to_vec();
+                    log(&format!("GAME HOOKS: searching the exe file too ({} MB of .text)", len >> 20));
+                    return Some((base + va, data));
+                }
+            }
+            None
+        })
+        .as_ref()
 }
 
 /// Offset of the single match of `s` in `t` (None if absent or ambiguous).
@@ -273,8 +317,22 @@ fn find_in(t: &[u8], s: &Sig) -> Option<usize> {
 // ------------------------------------------------------------------ selftest: hooks on a fake exe
 static T_ORIG: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
 static T_PF: PerFrame = PerFrame::new();
+static T_PF2: PerFrame = PerFrame::new();
+static T_ORIG2: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static T_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static T_IN2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// second per-frame test hook (site G): its calls tell `watch` the "game" renders
+unsafe extern "system" fn t_hook_pf2(x: usize) -> usize {
+    type F = unsafe extern "system" fn(usize) -> usize;
+    let (f, outer) = T_PF2.enter(&T_ORIG2, &T_IN2);
+    // SAFETY: as t_hook.
+    let r = unsafe { std::mem::transmute::<usize, F>(f)(x) };
+    if outer {
+        PerFrame::leave(&T_IN2);
+    }
+    r + 100
 }
 /// test hook K: the original + 100
 unsafe extern "system" fn t_hook<const K: usize>(x: usize) -> usize {
@@ -338,7 +396,7 @@ fn selftest_hooks() -> bool {
             install(x, 0x2000, &Hook { name, site, expect: 0, hook, orig: &T_ORIG[k], after_device, per_frame })
         };
         let plain = hk("test-plain", a, t_hook_pf as *const () as usize, 0, false, Some(&T_PF)).is_ok() && run(a, 5) == 106;
-        let via_stubs = hk("test-chain-stubs", c, t_hook::<1> as *const () as usize, 1, false, None).is_ok() && run(c, 5) == 106;
+        let via_stubs = hk("test-chain-stubs", c, t_hook::<1> as *const () as usize, 1, false, None).is_ok() && T_ORIG[1].load(SeqCst) == game && run(c, 5) == 106;
         let into_dll = hk("test-chain-dll", d, t_hook::<2> as *const () as usize, 2, false, None).is_ok(); // not run
         let loose_refused = hk("test-loose", e, t_hook::<3> as *const () as usize, 3, false, None).is_err() && run(e, 5) == 6;
         // rel32 across a cache line: only for after-device sites, before the device exists
@@ -346,27 +404,42 @@ fn selftest_hooks() -> bool {
         let split_ok = !one_line(b1) && hk("test-split", b1, t_hook::<4> as *const () as usize, 4, true, None).is_ok() && run(b1, 5) == 106;
         let split_refused = !one_line(b2) && hk("test-split-running", b2, t_hook::<5> as *const () as usize, 5, false, None).is_err();
         DEVICE_STARTED.store(dev, SeqCst);
+        // a code cave inside the "exe": E9 -> game, followed to the game function
+        let cave = x + 0x500;
+        put(cave, &[0xE9]);
+        put(cave + 1, &((game as i64 - (cave as i64 + 5)) as i32).to_le_bytes());
+        let f = caller(x + 0x440);
+        set_call(f, cave);
+        let cave_ok = install(x, 0x2000, &Hook { name: "test-cave", site: f, expect: game, hook: t_hook::<3> as *const () as usize, orig: &T_ORIG[3], after_device: false, per_frame: None }).is_ok()
+            && T_ORIG[3].load(SeqCst) == game
+            && run(f, 5) == 106;
+        // a second per-frame site that stays ours: its calls mean "the game renders"
+        let g = caller(x + 0x480);
+        let render_ok = install(x, 0x2000, &Hook { name: "test-render", site: g, expect: 0, hook: t_hook_pf2 as *const () as usize, orig: &T_ORIG2, after_device: false, per_frame: Some(&T_PF2) }).is_ok();
         // another mod unhooks by restoring the game call -> taken back
         set_call(a, game);
         watch_in(x, 0x2000);
         let restored = call_target(a) != Some(game) && run(a, 5) == 106;
-        // another mod hooks site A after us and never calls us (here: a stub to the game) -> taken back
+        // another mod hooks site A after us and never calls us (here: stubs to the game) ->
+        // judged over one interval, and only taken back while the game renders
         set_call(a, s1);
-        watch_in(x, 0x2000); // first look: judged over the next interval
+        watch_in(x, 0x2000); // first look
+        watch_in(x, 0x2000); // nothing rendered: not judged
         let waited = call_target(a) == Some(s1);
-        watch_in(x, 0x2000);
-        let bypass = waited && call_target(a) != Some(s1) && T_ORIG[0].load(SeqCst) == s1 && run(a, 5) == 106;
-        // re-entry through a loop goes to the game function
+        run(g, 1);
+        watch_in(x, 0x2000); // rendered, our hook at A not called: taken back
+        let bypass = waited && render_ok && call_target(a) != Some(s1) && T_ORIG[0].load(SeqCst) == game && T_PF.inner.load(SeqCst) == game && run(a, 5) == 106;
+        // re-entry through a loop goes to what our hook called before the take-back
         let (f1, o1) = T_PF.enter(&T_ORIG[0], &T_IN);
         let (f2, o2) = T_PF.enter(&T_ORIG[0], &T_IN);
         PerFrame::leave(&T_IN);
-        let guard = o1 && !o2 && f1 == s1 && f2 == game;
+        let guard = o1 && !o2 && f1 == game && f2 == game;
         if let Ok(mut live) = LIVE.lock() {
             live.retain(|l| !(x..x + 0x2000).contains(&l.site));
         }
-        let ok = plain && via_stubs && into_dll && loose_refused && split_ok && split_refused && restored && bypass && guard;
+        let ok = plain && via_stubs && into_dll && loose_refused && split_ok && split_refused && cave_ok && restored && bypass && guard;
         log(&format!(
-            "SELFTEST hooks: plain={plain} chain-stubs={via_stubs} chain-dll={into_dll} loose-refused={loose_refused} split={split_ok} split-refused={split_refused} restored={restored} bypass={bypass} loop-guard={guard}"
+            "SELFTEST hooks: plain={plain} chain-stubs={via_stubs} chain-dll={into_dll} loose-refused={loose_refused} split={split_ok} split-refused={split_refused} cave={cave_ok} restored={restored} bypass={bypass} loop-guard={guard}"
         ));
         ok
     }
@@ -409,15 +482,11 @@ pub fn call_target(site: usize) -> Option<usize> {
     read_call(site).map(|r| target_of(site, r))
 }
 
-/// The game function the E8 call at `site` leads to: its target if that is in the exe, else the
-/// exe code another mod's jump stubs there lead to (None if they lead into a DLL).
+/// The game function the E8 call at `site` leads to: its target, or the exe code another mod's
+/// jump stubs there lead to (None if they lead into a DLL).
 pub fn game_callee(base: usize, size: usize, site: usize) -> Option<usize> {
-    let exe = base..base + size;
     let t = call_target(site)?;
-    if exe.contains(&t) {
-        return Some(t);
-    }
-    follow(t, (base, size)).map(|(end, _)| end).filter(|e| exe.contains(e))
+    follow(t, 0).map(|(end, _)| end).filter(|e| (base..base + size).contains(e))
 }
 
 fn read_call(site: usize) -> Option<i32> {
@@ -493,29 +562,35 @@ pub struct Hook {
 /// State of a hook at a call the game makes every frame. Its hook goes through `enter` /
 /// `leave`: `calls` lets `watch` tell whether a mod that hooked the site after us still calls
 /// through us, and a call that re-enters the hook on the same thread (a loop: we call a mod that
-/// calls us again) goes straight to `game`, the game's own function, so every hook still runs
-/// once and the game function too.
+/// calls us again) goes to `inner` (what we called before the site was taken back) or else
+/// `game`, so every hook and the game function still run exactly once.
 pub struct PerFrame {
     pub calls: AtomicU64,
     /// the game function the site called (0 = unknown: then the site is never taken back from
     /// another mod, so no loop can form)
     pub game: AtomicUsize,
+    /// after a take-back over another mod: what our hook called before (0 = `game`)
+    pub inner: AtomicUsize,
 }
 impl PerFrame {
     pub const fn new() -> Self {
-        PerFrame { calls: AtomicU64::new(0), game: AtomicUsize::new(0) }
+        PerFrame { calls: AtomicU64::new(0), game: AtomicUsize::new(0), inner: AtomicUsize::new(0) }
     }
     /// Start of the hook: (function to call, true = outer call: do our work).
     pub fn enter(&self, orig: &AtomicUsize, inside: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> (usize, bool) {
         let nested = inside.try_with(|c| c.replace(true)).unwrap_or(false); // never panics (thread exit)
-        let game = self.game.load(Acquire);
-        if nested && game != 0 {
-            return (game, false);
+        if nested {
+            let to = match self.inner.load(Acquire) {
+                0 => self.game.load(Acquire),
+                f => f,
+            };
+            if to != 0 {
+                return (to, false);
+            }
+            return (orig.load(Acquire), false);
         }
-        if !nested {
-            self.calls.fetch_add(1, Relaxed);
-        }
-        (orig.load(Acquire), !nested)
+        self.calls.fetch_add(1, Relaxed);
+        (orig.load(Acquire), true)
     }
     /// End of the hook (only after an outer `enter`).
     pub fn leave(inside: &'static std::thread::LocalKey<std::cell::Cell<bool>>) {
@@ -538,18 +613,20 @@ struct Live {
     foreign: usize,
     /// the current state was logged
     noted: bool,
-    rehooks: u32,
+    /// when this site was taken back (the last minute)
+    rehooks: Vec<std::time::Instant>,
 }
 static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
-/// how often one site is taken back at most (two mods fighting over a call must not loop)
-const MAX_REHOOKS: u32 = 3;
+/// how often one site is taken back per minute at most (two mods fighting over a call)
+const MAX_REHOOKS: usize = 3;
 
 /// Every 2 s from the present path: are our call sites still ours? A mod that hooks a call
 /// after us either calls through to our hook (fine: our counter keeps rising) or replaces it
 /// (our hook would never run again). The latter, and a mod that restored the game's original
 /// call (unhooking), make us hook the site again, now in front of that mod (chained like at
-/// install). Only per-frame sites can be judged by their counter; the others are taken back only
-/// when the call leads straight to game code again.
+/// install). Only per-frame sites can be judged by their counter, and only while the game
+/// renders (another per-frame hook of ours is still being called: not a loading screen); the
+/// others are taken back only when the call leads straight to the game function again.
 pub fn watch() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
@@ -567,7 +644,14 @@ pub fn watch() {
 
 fn watch_in(base: usize, size: usize) {
     let Ok(mut live) = LIVE.lock() else { return };
-    for e in live.iter_mut() {
+    // calls since the previous check, per entry; the game renders if a per-frame site that is
+    // still ours was called
+    let delta: Vec<u64> = live.iter().map(|e| e.per_frame.map(|p| p.calls.load(Relaxed).wrapping_sub(e.seen)).unwrap_or(0)).collect();
+    let rendering = live.iter().zip(&delta).any(|(e, d)| *d > 0 && call_target(e.site) == Some(e.stub));
+    let now = std::time::Instant::now();
+    for (e, d) in live.iter_mut().zip(delta) {
+        e.seen = e.seen.wrapping_add(d);
+        let still_called = d > 0;
         let Some(rel) = read_call(e.site) else {
             if !e.noted {
                 e.noted = true;
@@ -576,11 +660,6 @@ fn watch_in(base: usize, size: usize) {
             continue;
         };
         let cur = target_of(e.site, rel);
-        let count = e.per_frame.map(|p| p.calls.load(Relaxed));
-        let still_called = count.is_some_and(|c| c != e.seen);
-        if let Some(c) = count {
-            e.seen = c;
-        }
         if cur == e.stub {
             e.foreign = 0;
             e.noted = false;
@@ -588,9 +667,10 @@ fn watch_in(base: usize, size: usize) {
         }
         // The site leads elsewhere now. Taken back only when that cannot form a loop:
         //  * it calls the game function again (another mod unhooked by restoring the call), or
-        //  * a per-frame site whose hook was not called once during a whole check interval
-        //    while the site already led to the other mod, and whose game function we know (if
-        //    the other mod does call us after all, `enter` sends that inner call to the game).
+        //  * a per-frame site whose hook was not called once during a whole check interval in
+        //    which the site already led to the other mod and the game rendered, and whose game
+        //    function we know (if the other mod does call us after all, `enter` sends that
+        //    inner call on to what we called before, so nothing runs twice or is skipped).
         let restored = e.game != 0 && cur == e.game;
         if !restored && e.foreign != cur {
             // first look at this target: judge it over the next interval
@@ -600,41 +680,49 @@ fn watch_in(base: usize, size: usize) {
             continue;
         }
         let in_exe = (base..base + size).contains(&cur);
-        let bypassed = !restored && !in_exe && !still_called && e.per_frame.is_some_and(|p| p.game.load(SeqCst) != 0);
+        let bypassed = !restored && !in_exe && !still_called && rendering && e.per_frame.is_some_and(|p| p.game.load(SeqCst) != 0);
+        e.rehooks.retain(|t| now.duration_since(*t) < std::time::Duration::from_secs(60));
         let refuse = if !(restored || bypassed) {
-            Some(if still_called {
-                "it calls through to our hook: fine".to_string()
+            if still_called {
+                Some("it calls through to our hook: fine")
+            } else if !rendering {
+                Some("waiting until the game renders to judge it")
             } else {
-                "our hook may no longer run there; left alone (taking it back could loop)".to_string()
-            })
-        } else if e.rehooks >= MAX_REHOOKS {
-            Some(format!("taken back {MAX_REHOOKS} times already; left alone"))
+                Some("our hook may no longer run there; left alone (taking it back could loop)")
+            }
+        } else if e.rehooks.len() >= MAX_REHOOKS {
+            Some("taken back 3 times in the last minute; left alone for now")
         } else if !one_line(e.site) {
-            Some("its rel32 crosses a cache line: cannot be taken back while the game runs".to_string())
+            Some("its rel32 crosses a cache line: cannot be taken back while the game runs")
         } else {
             None
         };
         if let Some(why) = refuse {
-            if !e.noted {
+            if !e.noted && rendering {
                 e.noted = true;
                 log(&format!("HOOK WATCH: {} at {:#x} -> {cur:#x}: {why}", e.name, e.site));
             }
             continue;
         }
-        let h = Hook { name: e.name, site: e.site, expect: 0, hook: 0, orig: e.orig, after_device: false, per_frame: e.per_frame };
-        let how = if restored { Ok("the game's own call was restored".to_string()) } else { foreign(base, size, &h, cur) };
         let Some(new_rel) = rel_to(e.site, e.stub) else { continue };
-        let res = how.and_then(|how| {
-            // our hook is not reached through this site now: orig can change before the site
-            e.orig.store(cur, SeqCst);
-            cas_rel32(e.site, rel, new_rel, false).map(|_| how)
+        let res = if restored { Ok((cur, None)) } else { resolve(base, size, e.name, e.game, cur).map(|(call, _, text)| (call, text)) };
+        let res = res.and_then(|(call, text)| {
+            // our hook is not reached through this site now: what it calls can change before
+            // the site leads to it again; a call that comes back into it goes to what it
+            // called before
+            let prev = e.orig.load(SeqCst);
+            if let Some(p) = e.per_frame {
+                p.inner.store(if restored { 0 } else { prev }, SeqCst);
+            }
+            e.orig.store(call, SeqCst);
+            cas_rel32(e.site, rel, new_rel, false).map(|_| text.unwrap_or_else(|| "the game's own call was restored".to_string()))
         });
-        e.rehooks += 1;
+        e.rehooks.push(now);
         match res {
             Ok(how) => {
                 e.foreign = 0;
                 e.noted = false;
-                log(&format!("HOOK WATCH: {} at {:#x} no longer reached our hook ({how}); hooked again in front of it ({}/{MAX_REHOOKS})", e.name, e.site, e.rehooks));
+                log(&format!("HOOK WATCH: {} at {:#x} no longer reached our hook ({how}); hooked again in front of it", e.name, e.site));
             }
             Err(err) => {
                 e.noted = true;
@@ -661,9 +749,10 @@ fn stub_for(base: usize, size: usize, target: usize) -> Option<usize> {
     code[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip+0]
     code[6..].copy_from_slice(&(target as u64).to_le_bytes());
     let mut old = 0u32;
-    // SAFETY: our own page; made writable, 14 bytes written, made RX again.
+    // SAFETY: our own page; made writable (and still executable: earlier stubs on it may be
+    // running), 14 bytes written to a part no stub uses yet, made RX again.
     unsafe {
-        VirtualProtect(*page as *mut c_void, 0x1000, PAGE_READWRITE, &mut old);
+        VirtualProtect(*page as *mut c_void, 0x1000, PAGE_EXECUTE_READWRITE, &mut old);
         std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, 14);
         VirtualProtect(*page as *mut c_void, 0x1000, PAGE_EXECUTE_READ, &mut old);
         FlushInstructionCache(GetCurrentProcess(), at as *const c_void, 14);
@@ -699,34 +788,23 @@ fn alloc_near(near: usize, image_size: usize) -> Option<usize> {
 /// Installs one hook; Err = nothing changed at that site.
 pub fn install(base: usize, size: usize, h: &Hook) -> Result<(), String> {
     let site = h.site;
-    let expect = h.expect;
     let rel = read_call(site).ok_or_else(|| format!("{}: site {site:#x} is not a CALL", h.name))?;
     let cur = target_of(site, rel);
-    let in_exe = (base..base + size).contains(&cur);
-    if in_exe && expect != 0 && cur != expect {
-        return Err(format!("{}: site calls {cur:#x}, expected {expect:#x}", h.name));
-    }
     let idle = h.after_device && !DEVICE_STARTED.load(SeqCst);
     if !one_line(site) && !idle {
         return Err(format!("{}: rel32 at {:#x} crosses a cache line and the game may be running that code; refusing", h.name, site + 1));
     }
-    let chained = if in_exe { None } else { Some(foreign(base, size, h, cur)?) };
-    // the game function behind the site: the call itself, the exe code another mod's stubs
-    // lead to, or the researched callee
-    let game = if in_exe {
-        cur
-    } else {
-        follow(cur, (base, size)).map(|(end, _)| end).filter(|e| (base..base + size).contains(e)).unwrap_or(expect)
-    };
+    let (call, game, chained) = resolve(base, size, h.name, h.expect, cur)?;
     let stub = stub_for(base, size, h.hook).ok_or_else(|| format!("{}: no stub space near the exe", h.name))?;
     let new_rel = rel_to(site, stub).ok_or_else(|| format!("{}: stub out of range", h.name))?;
     if let Some(p) = h.per_frame {
         p.game.store(game, SeqCst);
+        p.inner.store(0, SeqCst);
     }
-    h.orig.store(cur, SeqCst); // before the site can reach our hook
+    h.orig.store(call, SeqCst); // before the site can reach our hook
     cas_rel32(site, rel, new_rel, idle)?;
     if let Ok(mut live) = LIVE.lock() {
-        live.push(Live { name: h.name, site, stub, orig: h.orig, per_frame: h.per_frame, game, seen: 0, foreign: 0, noted: false, rehooks: 0 });
+        live.push(Live { name: h.name, site, stub, orig: h.orig, per_frame: h.per_frame, game, seen: 0, foreign: 0, noted: false, rehooks: Vec::new() });
     }
     log(&format!(
         "hook {} at {site:#x}: {} -> ens-fg{}",
@@ -737,33 +815,49 @@ pub fn install(base: usize, size: usize, h: &Hook) -> Result<(), String> {
     Ok(())
 }
 
-/// The site already calls `cur` outside the exe: another mod hooked this call first. Follows its
-/// jump stubs; accepted when they lead to the exe (the expected callee, if known) or into a
-/// loaded DLL that is not ours, which is then pinned. Returns the log text.
-fn foreign(base: usize, size: usize, h: &Hook, cur: usize) -> Result<String, String> {
-    let Some((end, hops)) = follow(cur, (base, size)) else {
-        return Err(format!("{}: site already redirected to {cur:#x}, which does not lead to executable code we can follow; left alone", h.name));
+/// Where the call target `cur` of a site leads: (what our hook calls, the game function or 0 if
+/// unknown, log text when another mod's hook is in front of it).
+///  * game code (not a jump): the game function itself; on a known build it must be `expect`.
+///  * jumps (another mod's stubs, also a code cave inside the exe): followed through committed
+///    executable memory. Ending in the game function: our hook calls it. Ending in a loaded DLL
+///    that is not ours: our hook calls that code, the address the stubs lead to (equivalent:
+///    they are pure jumps), not the first stub, which is the other mod's loose memory that it
+///    may free on unload; the DLL is pinned (never unloaded, so its code and data stay valid).
+///  * anything else (unreadable, a loop, code outside any DLL, our own code): refused.
+fn resolve(base: usize, size: usize, name: &str, expect: usize, cur: usize) -> Result<(usize, usize, Option<String>), String> {
+    let exe = base..base + size;
+    let Some((end, hops)) = follow(cur, expect) else {
+        return Err(format!("{name}: site already redirected to {cur:#x}, which does not lead to executable code we can follow; left alone"));
     };
-    let path = hops.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" -> ");
-    if (base..base + size).contains(&end) {
-        if h.expect != 0 && end != h.expect {
-            return Err(format!("{}: site redirected ({path}) to game code other than the expected {:#x}; left alone", h.name, h.expect));
+    if exe.contains(&end) {
+        if expect != 0 && end != expect {
+            return Err(if hops.len() == 1 {
+                format!("{name}: site calls {cur:#x}, expected {expect:#x}")
+            } else {
+                format!("{name}: site redirected ({}) to game code other than the expected {expect:#x}; left alone", path_of(&hops))
+            });
         }
-        return Ok(format!("chained after another hook ({path}, game)"));
+        let text = (hops.len() > 1).then(|| format!("chained after another hook ({}, game)", path_of(&hops)));
+        return Ok((end, end, text));
     }
+    let path = path_of(&hops);
     let Some((m, file)) = module_of(end) else {
-        return Err(format!("{}: site already redirected ({path}) to code outside any DLL; left alone", h.name));
+        return Err(format!("{name}: site already redirected ({path}) to code outside any DLL; left alone"));
     };
     if m as usize == crate::own_module() {
-        return Err(format!("{}: site already leads to ens-fg ({path}); left alone", h.name));
+        return Err(format!("{name}: site already leads to ens-fg ({path}); left alone"));
     }
     // keep that DLL loaded for the rest of the process: our hook calls into it
     let mut pinned: HMODULE = std::ptr::null_mut();
     // SAFETY: FROM_ADDRESS with an address inside a loaded module; out-param valid.
     let ok = unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, end as *const u16, &mut pinned) };
     if ok == 0 || pinned != m {
-        return Err(format!("{}: site already redirected into {} ({path}), which could not be kept loaded; left alone", h.name, file.display()));
+        return Err(format!("{name}: site already redirected into {} ({path}), which could not be kept loaded; left alone", file.display()));
     }
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(format!("chained after another mod's hook ({path}, {name})"))
+    let file_name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok((end, expect, Some(format!("chained after another mod's hook ({path}, {file_name})"))))
+}
+
+fn path_of(hops: &[usize]) -> String {
+    hops.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" -> ")
 }
