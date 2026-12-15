@@ -201,7 +201,7 @@ pub fn install(build: patch::Build) {
     let _ = NGX_PATH.set(wide(ours));
     // NGX Init: version -> [rsp+40], &FeatureCommonInfo -> [rsp+38], application id -> ecx
     match build.locate(&l.ngx_init) {
-        Some(site) => match patch::install(base, size, &Hook { name: "ngx-init", site, expect: build.callee(&l.ngx_init), hook: h_ngx_init as *const () as usize, orig: &O_NGX_INIT }) {
+        Some(site) => match patch::install(base, size, &Hook { name: "ngx-init", site, expect: build.callee(&l.ngx_init), hook: h_ngx_init as *const () as usize, orig: &O_NGX_INIT, after_device: true, per_frame: None }) {
             Ok(()) => log("DLSS PRESET: the game's NGX initialisation will search our folder for DLSS"),
             Err(e) => log(&format!("DLSS PRESET: {e} (DLSS still found through Streamline)")),
         },
@@ -221,7 +221,8 @@ pub fn install(build: patch::Build) {
     if !ok {
         return;
     }
-    let set_ui = build.locate(&l.set_ui).and_then(patch::call_target).filter(|t| (base..base + size).contains(t));
+    // the game function there (through another mod's hook at that call, if there is one)
+    let set_ui = build.locate(&l.set_ui).and_then(|s| patch::game_callee(base, size, s));
     let Some(set_ui) = set_ui else {
         log("DLSS PRESET: NGX SetUI helper not found on this build -> feature off");
         return;
@@ -237,7 +238,7 @@ pub fn install(build: patch::Build) {
             log(&format!("DLSS PRESET: {name}: code not found on this build"));
             return false;
         };
-        match patch::install(base, size, &Hook { name, site, expect: build.callee(s), hook, orig }) {
+        match patch::install(base, size, &Hook { name, site, expect: build.callee(s), hook, orig, after_device: name != "menu-dlss-quality", per_frame: None }) {
             Ok(()) => true,
             Err(e) => {
                 log(&format!("DLSS PRESET: {e}"));

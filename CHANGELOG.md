@@ -4,6 +4,33 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.2.1] - unreleased
+
+Works together with other mods that hook the same game code, and with game update
+2026-12-15 (build 27410447).
+
+### Fixed
+- Frame generation was on but did not generate frames when another mod hooks the same game
+  call (reported with The Worst Map Mod, which hooks the game's upscaler call too). The mod
+  refused to hook a call another mod had already redirected, so it got no frame data. It now
+  follows the other mod's jump to its code and calls through it, so both mods work. This
+  applies to every game call the mod hooks (camera, frame data, the settings menu rows and the
+  DLSS preset calls). The other mod's DLL is kept loaded so the code the mod calls cannot go
+  away. Only jumps to code inside a loaded DLL are followed; anything else stays untouched
+  (that feature stays off and ens-fg.log says why).
+- On game build 27410447 the DLSS preset feature stayed off ("crosses a cache line;
+  refusing"): the update moved one call so it can no longer be changed in one step. The mod
+  now changes it before the game can run that code (before the game creates its Vulkan
+  device); everywhere else it keeps the one-step change.
+
+### Added
+- Hook watch: every 2 seconds the mod checks that its game hooks are still in place. If a mod
+  loaded later hooks the same call and no longer calls through to this mod, or another mod
+  removes its hook by restoring the game's call, the mod hooks that call again in front of it
+  (at most 3 times per call). Taking a call back is only done where it cannot loop between two
+  mods: if the other mod does call back into this mod, that inner call goes straight to the
+  game. Everything is logged with "HOOK WATCH:".
+
 ## [1.2.0] - 2026-12-14
 
 Kiln support.

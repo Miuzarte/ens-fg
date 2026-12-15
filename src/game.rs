@@ -62,27 +62,28 @@ pub fn install() {
         }
         let site = |s: &crate::layout::Site| (build.locate(s), build.callee(s));
         let mut sites = vec![
-            ("camera-build", site(&l.cam), h_cam as *const () as usize, &O_CAM),
-            ("upscaler-inputs", site(&l.ups), h_upscale as *const () as usize, &O_UPS),
-            ("menu-antialiasing", site(&l.aa), h_aa as *const () as usize, &O_AA),
-            ("menu-vsync", site(&l.vsync), h_vsync as *const () as usize, &O_VSYNC),
+            ("camera-build", site(&l.cam), h_cam as *const () as usize, &O_CAM, Some(&PF_CAM)),
+            ("upscaler-inputs", site(&l.ups), h_upscale as *const () as usize, &O_UPS, Some(&PF_UPS)),
+            ("menu-antialiasing", site(&l.aa), h_aa as *const () as usize, &O_AA, None),
+            ("menu-vsync", site(&l.vsync), h_vsync as *const () as usize, &O_VSYNC, None),
         ];
         if let Some(s) = &l.reflex {
-            sites.push(("menu-reflex", site(s), h_reflex as *const () as usize, &O_REFLEX));
+            sites.push(("menu-reflex", site(s), h_reflex as *const () as usize, &O_REFLEX, None));
         }
-        // the generic list widget is whatever the VSync row calls (before we hook it)
-        if let Some(site) = sites[3].1 .0 {
-            if let Some(t) = patch::call_target(site).filter(|t| (base..base + size).contains(t)) {
+        // the generic list widget is the game function the VSync row calls (before we hook it;
+        // through another mod's hook there if needed)
+        if let (Some(site), expect) = sites[3].1 {
+            if let Some(t) = patch::game_callee(base, size, site).or((expect != 0).then_some(expect)) {
                 LIST_WIDGET.store(t, SeqCst);
             }
         }
         let mut ok = [false; 5];
-        for (i, (name, (site, expect), hook, orig)) in sites.into_iter().enumerate() {
+        for (i, (name, (site, expect), hook, orig, per_frame)) in sites.into_iter().enumerate() {
             let Some(site) = site else {
                 log(&format!("GAME HOOKS: {name}: code not found on this build -> feature off"));
                 continue;
             };
-            match patch::install(base, size, &Hook { name, site, expect, hook, orig }) {
+            match patch::install(base, size, &Hook { name, site, expect, hook, orig, after_device: false, per_frame }) {
                 Ok(()) => ok[i] = true,
                 Err(e) => log(&format!("GAME HOOKS: {e}")),
             }
@@ -102,12 +103,24 @@ pub fn install() {
 }
 
 // ------------------------------------------------------------------ camera
+static PF_CAM: patch::PerFrame = patch::PerFrame::new();
+static PF_UPS: patch::PerFrame = patch::PerFrame::new();
+thread_local! {
+    static IN_CAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IN_UPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 unsafe extern "system" fn h_cam(xf: usize, ctrl: usize, r8: usize, r9: usize) -> usize {
     type F = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
-    // SAFETY: the function the site called before us, original arguments.
-    let r = unsafe { std::mem::transmute::<usize, F>(O_CAM.load(Acquire))(xf, ctrl, r8, r9) };
-    LAST_XF.store(xf, Relaxed);
-    LAST_CTRL.store(ctrl, Relaxed);
+    let (f, outer) = PF_CAM.enter(&O_CAM, &IN_CAM);
+    // SAFETY: the function the site called before us (or, re-entered through another mod's
+    // hook, the game's own function), original arguments.
+    let r = unsafe { std::mem::transmute::<usize, F>(f)(xf, ctrl, r8, r9) };
+    if outer {
+        patch::PerFrame::leave(&IN_CAM);
+        LAST_XF.store(xf, Relaxed);
+        LAST_CTRL.store(ctrl, Relaxed);
+    }
     r
 }
 
@@ -231,12 +244,18 @@ fn note_render_scale(ow: u32, oh: u32, sw: u32, sh: u32) {
 }
 
 unsafe extern "system" fn h_upscale(fb: usize, u: usize, params: usize, r9: usize) -> usize {
-    if fg::wants_inputs() && catch_unwind(|| capture(u, params)).is_err() {
+    let (f, outer) = PF_UPS.enter(&O_UPS, &IN_UPS);
+    if outer && fg::wants_inputs() && catch_unwind(|| capture(u, params)).is_err() {
         fg::note_input_problem("panic while reading upscaler inputs (caught)");
     }
     type F = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
-    // SAFETY: the function the site called before us, original arguments.
-    unsafe { std::mem::transmute::<usize, F>(O_UPS.load(Acquire))(fb, u, params, r9) }
+    // SAFETY: the function the site called before us (or, re-entered through another mod's
+    // hook, the game's own function), original arguments.
+    let r = unsafe { std::mem::transmute::<usize, F>(f)(fb, u, params, r9) };
+    if outer {
+        patch::PerFrame::leave(&IN_UPS);
+    }
+    r
 }
 
 // ------------------------------------------------------------------ settings menu

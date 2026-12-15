@@ -448,6 +448,7 @@ unsafe extern "system" fn r_create_surface(inst: usize, ci: usize, a: usize, out
     call!(gi(inst, c"vkCreateWin32SurfaceKHR"), fn(usize, usize, usize, usize) -> i32, inst, ci, a, out)
 }
 unsafe extern "system" fn r_create_device(pd: usize, ci: usize, a: usize, out: usize) -> i32 {
+    crate::patch::DEVICE_STARTED.store(true, SeqCst);
     let f = pick(c"vkCreateDevice", || {
         if crate::sl_create_device_known() {
             crate::create_device_wrapper as *const () as usize

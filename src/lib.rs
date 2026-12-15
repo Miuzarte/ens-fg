@@ -620,6 +620,11 @@ std::arch::global_asm!(
 /// Two copies of this DLL in one process (Kiln's library copy and the one in the game folder, or
 /// a package Kiln split): the one a by-name lookup of "vulkan-1.dll" finds is the one the game
 /// and Kiln use. Any other copy must never start Streamline. Some(path of the active copy).
+/// Base of our own vulkan-1.dll (0 if unknown).
+fn own_module() -> usize {
+    module_of(own_module as *const () as usize).map(|m| m.0 as usize).unwrap_or(0)
+}
+
 fn other_copy_active() -> Option<PathBuf> {
     #[link(name = "kernel32")]
     extern "system" {
@@ -797,6 +802,7 @@ fn stabilize_extension_names(ci: usize) {
 
 unsafe extern "system" fn create_device_wrapper(pd: usize, ci: *const c_void, alloc: *const c_void, out: *mut usize) -> i32 {
     fg::PHYS_DEV.store(pd, std::sync::atomic::Ordering::SeqCst);
+    patch::DEVICE_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
     let r = unsafe { create_device_inner(pd, ci, alloc, out) };
     if r == 0 {
         DEVICE.store(safe_read_u64(out as usize).unwrap_or(0) as usize, std::sync::atomic::Ordering::SeqCst);

@@ -913,6 +913,8 @@ fn pre_present() {
 
 fn post_present() {
     hud::on_present();
+    // are our game hooks still reached? (another mod may hook the same calls later)
+    let _ = catch_unwind(crate::patch::watch);
     with_frame(|fr, s| {
         marker(fr, s, PCL_PRESENT_END);
         fr.n += 1;
