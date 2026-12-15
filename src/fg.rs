@@ -47,10 +47,13 @@ pub struct FgCfg {
     /// FPS overlay shown at start / its toggle key
     pub overlay: bool,
     pub overlay_hotkey: i32,
+    /// hud-less + UI images for frame generation (fg_hud_tags=0: none, e.g. for a mod that draws
+    /// its own UI after the game's composite)
+    pub hud_tags: bool,
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, overlay: false, overlay_hotkey: 0x78 })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, overlay: false, overlay_hotkey: 0x78, hud_tags: true })
 }
 pub fn read_fg_cfg(txt: &str) -> FgCfg {
     let get = |k: &str| txt.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| a.trim() == k).map(|(_, v)| v.trim().to_string());
@@ -82,6 +85,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         reflex_was_off: b("fg_reflex_was_off", false),
         overlay: b("overlay", false),
         overlay_hotkey: key("overlay_hotkey", 0x78),
+        hud_tags: b("fg_hud_tags", true),
     }
 }
 
@@ -771,6 +775,12 @@ fn key_down(vk: i32) -> bool {
     // SAFETY: plain query.
     (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
 }
+/// Our hotkeys are plain key presses: with Shift / Ctrl / Alt held the key belongs to something
+/// else (another mod's or overlay's shortcut, Alt+F4 ...).
+fn hotkey_down(vk: i32) -> bool {
+    let modifier = |k: i32| matches!(k, 0x10..=0x12 | 0xa0..=0xa5);
+    key_down(vk) && (modifier(vk) || ![0x10, 0x11, 0x12].iter().any(|m| key_down(*m)))
+}
 
 fn pre_present() {
     with_frame(|fr, s| {
@@ -802,9 +812,12 @@ fn pre_present() {
                 submit(fr, s, &inp, 0, "upscaler hook");
             }
         }
-        // hud-less / UI were tagged before but not for this frame (HUD replay missed, SDR, HUD
-        // separation off): set them to null so Streamline never reads an older UI image
-        if !fsr::active() && fr.hud_frame > 0 && fr.hud_frame != fr.n {
+        // hud-less / UI were tagged before but not in the last frames (HUD replay missed, SDR, HUD
+        // separation off): set them to null so Streamline never reads an older UI image. A single
+        // missed frame is left alone: switching the tags off and on every few frames (a frame
+        // where the composite was recorded on another thread, a loading hitch) makes the HUD of
+        // generated frames flicker; the tagged images stay valid (the game reuses them).
+        if !fsr::active() && fr.hud_frame > 0 && fr.hud_frame + 2 < fr.n {
             null_hud_tags(fr, s);
         }
         marker(fr, s, PCL_RENDER_END);
@@ -813,7 +826,7 @@ fn pre_present() {
             fr.caps_done = true;
             query_caps(s);
         }
-        let down = key_down(cfg().hotkey);
+        let down = hotkey_down(cfg().hotkey);
         if down && !fr.key_was_down && foreground_is_ours() {
             let cur = effective_backend();
             if cur != 0 {
@@ -836,7 +849,7 @@ fn pre_present() {
             }
         }
         fr.key_was_down = down;
-        let odown = key_down(cfg().overlay_hotkey);
+        let odown = hotkey_down(cfg().overlay_hotkey);
         if odown && !fr.okey_was_down && foreground_is_ours() {
             let on = !overlay::visible();
             overlay::init(on);
@@ -1146,6 +1159,13 @@ pub fn wrap(name: &str, r: Pfn) -> Pfn {
     if r == 0 || !cfg().enabled || SL_MODULE.load(Relaxed) == 0 {
         return r;
     }
+    if crate::in_own_module(r) {
+        static LOGGED: AtomicU32 = AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Relaxed) < 8 {
+            log(&format!("FG: {name} resolved to a function of this mod itself ({r:#x}): not wrapped again"));
+        }
+        return r;
+    }
     if let Some(w) = hud::wrap(name, r) {
         return w;
     }
@@ -1219,6 +1239,12 @@ fn shutdown_streamline(dev: usize) {
 /// The game destroys its device only on an orderly shutdown (never after a crash): a session
 /// that ends this way is not a crash, even if it lasted less than the guard's 15 s.
 unsafe extern "system" fn w_destroy_device(dev: usize, alloc: *const c_void) {
+    let game_dev = crate::DEVICE.load(SeqCst);
+    if dev == 0 || (game_dev != 0 && dev != game_dev) {
+        // not the game's device (a tool's): nothing of ours is on it
+        // SAFETY: Streamline's vkDestroyDevice, original arguments.
+        return unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void)>(orig(W_DESTROY_DEVICE))(dev, alloc) };
+    }
     let _ = catch_unwind(crate::guard_clean_exit);
     let _ = catch_unwind(|| flush_deferred("the game destroys its device"));
     // a FidelityFX swap-chain still alive (the game did not destroy it): it goes first
@@ -1238,14 +1264,27 @@ unsafe extern "system" fn w_destroy_device(dev: usize, alloc: *const c_void) {
         realsc::forget_device(dev);
     });
     // SAFETY: Streamline's vkDestroyDevice, original arguments.
-    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void)>(orig(W_DESTROY_DEVICE))(dev, alloc) }
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void)>(orig(W_DESTROY_DEVICE))(dev, alloc) };
+    // a later device of the game is the game's device again
+    crate::DEVICE.store(0, SeqCst);
+}
+
+/// A present of the game's frame: one of the swap-chains the game made through us (or a
+/// FidelityFX one, or one we destroyed for it). Anything else (a tool's window presenting
+/// through the same function) is not a game frame and is passed on untouched.
+fn game_present(sc: u64) -> bool {
+    sc != 0 && (swapchain_alive(sc) || is_dead(sc) || catch_unwind(|| fsr::owns(sc)).unwrap_or(false) || LIVE_SC.lock().map(|g| g.is_empty()).unwrap_or(true))
 }
 
 unsafe extern "system" fn w_present(queue: usize, info: *const c_void) -> i32 {
-    let _ = catch_unwind(pre_present);
-    let _ = catch_unwind(|| fsr::note_present_queue(queue));
     // VkPresentInfoKHR: swapchainCount @0x20, pSwapchains @0x28
     let sc = safe_read_u64(info as usize + 0x28).and_then(|p| safe_read_u64(p as usize)).unwrap_or(0);
+    if !game_present(sc) {
+        // SAFETY: Streamline's vkQueuePresentKHR, original arguments.
+        return unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(orig(W_PRESENT))(queue, info) };
+    }
+    let _ = catch_unwind(pre_present);
+    let _ = catch_unwind(|| fsr::note_present_queue(queue));
     let r = if is_dead(sc) {
         note_dead_use("vkQueuePresentKHR", sc);
         VK_ERROR_OUT_OF_DATE_KHR
@@ -1703,6 +1742,9 @@ unsafe extern "system" fn w_barrier2khr(cmd: usize, dep: *const c_void) {
 }
 
 unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, alloc: *const c_void, out: *mut u64) -> i32 {
+    // the game's window surface: the real swap-chain book-keeping only looks at swap-chains on it
+    // (VkSwapchainCreateInfoKHR.surface @0x18)
+    let _ = catch_unwind(|| realsc::note_game_surface(safe_read_u64(ci as usize + 0x18).unwrap_or(0)));
     // DLSS-G guide: frame generation must be off while the swap-chain is re-created
     let _ = catch_unwind(|| {
         with_frame(|fr, _| {
@@ -2356,5 +2398,6 @@ pub fn selftest() -> bool {
     let expect = 1.0 / 10.0 * f / (16.0 / 9.0);
     let ok_move = (ndc_x - expect).abs() < 1e-3 && (pr[3] - 10.0).abs() < 1e-3;
     log(&format!("SELFTEST fg: identity={ident} moved ndc_x={ndc_x:.5} expect={expect:.5} w={:.4} -> {ok_move}", pr[3]));
-    ident && ok_move
+    let hud = hud::selftest();
+    ident && ok_move && hud
 }

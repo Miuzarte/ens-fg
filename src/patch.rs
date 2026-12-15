@@ -109,6 +109,14 @@ fn jump_at(a: usize) -> Option<usize> {
 pub fn image() -> Option<(usize, usize)> {
     // SAFETY: null => handle of the process executable.
     let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    image_of(base)
+}
+
+/// (base, SizeOfImage) of the PE image loaded at `base`.
+pub fn image_of(base: usize) -> Option<(usize, usize)> {
+    if base == 0 {
+        return None;
+    }
     let rd = |a: usize| {
         let mut b = [0u8; 4];
         safe_read(a, &mut b).then(|| u32::from_le_bytes(b))
@@ -640,6 +648,7 @@ pub fn watch() {
     if let Some((base, size)) = image() {
         watch_in(base, size);
     }
+    let _ = catch_unwind(crate::coexist::check_late_hook);
 }
 
 fn watch_in(base: usize, size: usize) {

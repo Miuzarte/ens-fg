@@ -265,7 +265,7 @@ struct Cfg {
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 15] = [
+const INI_KEYS: [(&str, &str, &str); 16] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
     ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX 40 and newer), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
@@ -281,6 +281,7 @@ const INI_KEYS: [(&str, &str, &str); 15] = [
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
     ("fg_tag_copy", "0", "# advanced: fg_tag_copy=1 lets Streamline copy depth/motion vectors right away"),
     ("fg_reflex", "1", "# advanced: let the mod run NVIDIA Reflex (needed by DLSS FG)"),
+    ("fg_hud_tags", "1", "# advanced: fg_hud_tags=0 gives frame generation no separate HUD image (try it if another mod's on-screen UI flickers with FG on)"),
 ];
 
 fn read_cfg(fg: &Path) -> Cfg {
@@ -406,27 +407,44 @@ const REQUIRED_FILES: [&str; 7] =
 /// the exe folder (run 2026-12-09 04:33, sl.log NGXSecureLoadFeature). So DLSS is always loaded
 /// from our folder: we ship nvngx_dlss.dll there; if the game ever ships a NEWER one (or we have
 /// none, e.g. nvngx_dlssd.dll), the game's copy is copied in. The game's files are not touched.
+///
+/// A tool such as DLSS Swapper swaps the game's copy (also to an OLDER version, or back to the
+/// original): when the game's file changed since the last start (size or time, kept in
+/// ngx-sync.txt), the game's copy is used whatever its version, so the player's choice applies.
 fn sync_game_ngx_dlls(game: &Path, fg: &Path) {
+    let record = fg.join("ngx-sync.txt");
+    let before = std::fs::read_to_string(&record).unwrap_or_default();
+    let mut after = String::new();
     for name in ["nvngx_dlss.dll", "nvngx_dlssd.dll"] {
         let src = game.join(name);
-        if !src.exists() {
+        let Ok(meta) = std::fs::metadata(&src) else {
             continue;
-        }
+        };
+        let stamp = format!("{name} {} {}", meta.len(), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0));
+        let known = before.lines().find(|l| l.starts_with(&format!("{name} ")));
+        let changed = known.is_some_and(|l| l.trim() != stamp);
+        after.push_str(&stamp);
+        after.push_str("\r\n");
         let dst = fg.join(name);
         let (gv, ov) = (dlss::file_version(&src), dlss::file_version(&dst));
         let fmt = |v: Option<(u32, u32, u32, u32)>| v.map(|v| format!("{}.{}.{}.{}", v.0, v.1, v.2, v.3)).unwrap_or_else(|| "none".into());
-        if dst.exists() && (gv.is_none() || gv <= ov) {
+        if changed && gv.is_some() && gv != ov {
+            log(&format!("{name}: the game's copy changed since the last start (DLSS Swapper or a game update?) -> using it ({}) instead of ours ({})", fmt(gv), fmt(ov)));
+        } else if dst.exists() && (gv.is_none() || gv <= ov) {
             log(&format!("{name}: using ours ({}), game has {}", fmt(ov), fmt(gv)));
             continue;
         }
         let tmp = fg.join(format!("{name}.tmp"));
         match std::fs::copy(&src, &tmp).and_then(|_| std::fs::rename(&tmp, &dst)) {
-            Ok(_) => log(&format!("{name}: the game's copy ({}) is newer than ours ({}) -> copied into the mod folder", fmt(gv), fmt(ov))),
+            Ok(_) => log(&format!("{name}: the game's copy ({}) copied into the mod folder (ours was {})", fmt(gv), fmt(ov))),
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 log(&format!("{name}: copy into the mod folder failed ({e})"));
             }
         }
+    }
+    if after != before {
+        let _ = std::fs::write(&record, after);
     }
 }
 
@@ -514,11 +532,22 @@ fn state() -> &'static State {
                 log("enabled=0 -> pass-through");
                 return State { sl_gipa: 0, sl_gdpa: 0 };
             }
+            // Crash guard: a session that ends within 15 s of device creation without a clean exit
+            // leaves the sentinel behind. That is a crash (this mod's, Streamline's, or another
+            // mod's) or the game being closed by force, so one alone does not turn Streamline off:
+            // two such sessions in a row do (for one session).
             let sentinel = fg.join("ens-fg.running");
-            if sentinel.exists() && !cfg.ignore_crash_guard {
-                let _ = std::fs::rename(&sentinel, fg.join("ens-fg.crashed"));
-                log("CRASH GUARD: the previous session with Streamline crashed (it never got 15 s past device creation) -> this session runs WITHOUT Streamline (see ens-fg.crashed; delete it or set ignore_crash_guard=1 to retry)");
+            let unclean = if sentinel.exists() && !cfg.ignore_crash_guard { guard_count(&sentinel) + 1 } else { 0 };
+            if unclean >= 2 {
+                if std::fs::rename(&sentinel, fg.join("ens-fg.crashed")).is_err() {
+                    // never trip again and again because the file cannot be renamed
+                    let _ = std::fs::remove_file(&sentinel);
+                }
+                log("CRASH GUARD: the last 2 sessions with Streamline ended within 15 s of device creation without a clean exit (crashed, or closed by force) -> this session runs WITHOUT Streamline (see ens-fg.crashed; set ignore_crash_guard=1 to never do this)");
                 return State { sl_gipa: 0, sl_gdpa: 0 };
+            }
+            if unclean == 1 {
+                log("CRASH GUARD: the previous session ended within 15 s of device creation without a clean exit (a crash of this mod or another one, or closed by force); Streamline stays on, and if this session ends the same way the next one runs without it");
             }
             sync_game_ngx_dlls(game, fg);
             // another tool (Kiln's overlay) hooked our exports: set up coexist mode BEFORE
@@ -536,7 +565,7 @@ fn state() -> &'static State {
             }
             match init_streamline(fg, &cfg) {
                 Ok(st) => {
-                    let _ = std::fs::write(&sentinel, b"Streamline active; removed 15 s after the game created its Vulkan device\r\n");
+                    let _ = std::fs::write(&sentinel, format!("Streamline active; removed 15 s after the game created its Vulkan device\r\nunclean={unclean}\r\n"));
                     let _ = SENTINEL.set(sentinel.clone());
                     log("Streamline active: the game now resolves Vulkan through sl.interposer");
                     // menu rows, frame inputs and DLSS preset hooks (each feature checks its own switch)
@@ -625,6 +654,14 @@ fn own_module() -> usize {
     module_of(own_module as *const () as usize).map(|m| m.0 as usize).unwrap_or(0)
 }
 
+/// Is `a` inside our own vulkan-1.dll? (a function another layer hands back that is one of ours
+/// must never be wrapped again: our wrapper would end up calling itself)
+pub(crate) fn in_own_module(a: usize) -> bool {
+    static RANGE: OnceLock<(usize, usize)> = OnceLock::new();
+    let (b, n) = *RANGE.get_or_init(|| patch::image_of(own_module()).unwrap_or((0, 0)));
+    b != 0 && a >= b && a < b + n
+}
+
 fn other_copy_active() -> Option<PathBuf> {
     #[link(name = "kernel32")]
     extern "system" {
@@ -649,6 +686,29 @@ fn caller_is_game(ret: usize) -> bool {
     matches!(module_of(ret), Some((m, _)) if m == exe)
 }
 
+/// Another module (not the game, not Streamline / NGX / FidelityFX / Windows / the driver)
+/// resolving Vulkan through us: it gets the system loader. Logged once per module (at most 16),
+/// so a loader that wraps the game's own calls (then frame generation cannot start) shows.
+fn note_other_caller(ret: usize) {
+    static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    if DEPTH.with(|d| d.get()) != 0 || caller_is_game(ret) || coexist::is_helper(ret) {
+        return;
+    }
+    let Some((m, path)) = module_of(ret) else { return };
+    {
+        let Ok(mut g) = SEEN.lock() else { return };
+        if g.contains(&(m as usize)) || g.len() >= 16 {
+            return;
+        }
+        g.push(m as usize);
+    }
+    let _ = dirs();
+    log(&format!(
+        "VULKAN: {} resolves Vulkan through this mod's vulkan-1.dll and gets Windows' Vulkan loader (its own Vulkan work is left alone). If the game itself reaches Vulkan through it (a loader that wraps the game's calls), frame generation cannot start",
+        path.display()
+    ));
+}
+
 /// Is this call one the game makes (directly, or through a tool that hooked our exports, see
 /// coexist.rs)? Checked before anything else touches state(): DEPTH first.
 fn game_side(ret: usize) -> bool {
@@ -658,6 +718,7 @@ fn game_side(ret: usize) -> bool {
 unsafe extern "system" fn gipa_impl(instance: usize, name: *const c_char, ret: usize) -> Pfn {
     let to_sl = catch_unwind(|| game_side(ret) && state().sl_gipa != 0).unwrap_or(false);
     if !to_sl {
+        let _ = catch_unwind(|| note_other_caller(ret));
         return unsafe { b_gipa(instance, name) };
     }
     unsafe { game_gipa(instance, name) }
@@ -732,6 +793,15 @@ fn own_gdpa() -> Pfn {
 // invalidates that buffer -> the game read a dangling pointer -> ACCESS_VIOLATION (crash
 // 2026-12-09 03:14:47). Fix: before calling Streamline, copy every extension name into
 // memory we own forever and point the game's array entries at those identical copies.
+/// Sessions in a row that left the sentinel behind before this one (its `unclean=` line; 0 for a
+/// sentinel without one).
+fn guard_count(sentinel: &Path) -> u32 {
+    std::fs::read_to_string(sentinel)
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("unclean=").and_then(|v| v.trim().parse().ok())))
+        .unwrap_or(0)
+}
+
 /// Crash-guard sentinel; cleared 15 s after the game's vkCreateDevice succeeded.
 static SENTINEL: OnceLock<PathBuf> = OnceLock::new();
 fn arm_guard_clear() {
@@ -801,8 +871,18 @@ fn stabilize_extension_names(ci: usize) {
 }
 
 unsafe extern "system" fn create_device_wrapper(pd: usize, ci: *const c_void, alloc: *const c_void, out: *mut usize) -> i32 {
-    fg::PHYS_DEV.store(pd, std::sync::atomic::Ordering::SeqCst);
     patch::DEVICE_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = catch_unwind(coexist::check_late_hook);
+    if DEVICE.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        // a second device while the game's lives (a tool's): created as asked, nothing of ours
+        // (no FSR queues, not taken for the game's device)
+        let f = SL_CREATE_DEVICE.load(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: Streamline's vkCreateDevice (non-zero: stored before this wrapper is handed out).
+        let r = unsafe { std::mem::transmute::<usize, FnCreateDevice>(f)(pd, ci, alloc, out) };
+        log(&format!("vkCreateDevice: a second device while the game's is alive -> {r} (left alone)"));
+        return r;
+    }
+    fg::PHYS_DEV.store(pd, std::sync::atomic::Ordering::SeqCst);
     let r = unsafe { create_device_inner(pd, ci, alloc, out) };
     if r == 0 {
         DEVICE.store(safe_read_u64(out as usize).unwrap_or(0) as usize, std::sync::atomic::Ordering::SeqCst);
@@ -862,6 +942,7 @@ unsafe fn create_device_inner(pd: usize, ci: *const c_void, alloc: *const c_void
 unsafe extern "system" fn gdpa_impl(device: usize, name: *const c_char, ret: usize) -> Pfn {
     let to_sl = catch_unwind(|| game_side(ret) && state().sl_gdpa != 0).unwrap_or(false);
     if !to_sl {
+        let _ = catch_unwind(|| note_other_caller(ret));
         return unsafe { b_gdpa(device, name) };
     }
     unsafe { game_gdpa(device, name) }

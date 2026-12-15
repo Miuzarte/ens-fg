@@ -69,15 +69,71 @@ pub fn exports_hooked() -> bool {
 }
 
 /// A caller that is not the exe (lib.rs checks that first): game side while coexist mode is on,
-/// and before state() has decided, as long as our exports are hooked. Never one of our helpers.
+/// and before state() has decided, as long as our exports are hooked, if it is the tool that
+/// hooked them (its detour calls our original entry on the game's behalf) or anonymous memory
+/// (a hook's trampoline). Never one of our helpers, and never another DLL: another mod or tool
+/// that resolved Vulkan through us gets the system loader, as without the hook, so its own
+/// devices, swap-chains and presents never go through our frame generation.
 pub fn game_side_caller(ret: usize) -> bool {
     let decided = crate::STATE.get().is_some();
     let hooked = if decided { flipped() } else { exports_hooked() };
-    hooked && !is_helper(ret)
+    if !hooked || is_helper(ret) {
+        return false;
+    }
+    match module_of(ret) {
+        None => true,
+        Some((m, _)) => {
+            let tools = hook_tools();
+            // the tool could not be identified: as before, everyone but the helpers
+            tools.is_empty() || tools.contains(&(m as usize))
+        }
+    }
+}
+
+/// The modules whose code our two exported entries jump to (the hooking tool; 0, 1 or 2).
+/// Fixed once coexist mode is on; looked up each time before that (a short window).
+static TOOLS: OnceLock<Vec<usize>> = OnceLock::new();
+fn hook_tools() -> Vec<usize> {
+    if let Some(t) = TOOLS.get() {
+        return t.clone();
+    }
+    find_tools()
+}
+fn find_tools() -> Vec<usize> {
+    let mut v = Vec::new();
+    for f in [vkGetInstanceProcAddr as *const () as usize, vkGetDeviceProcAddr as *const () as usize] {
+        if entry_intact(f) {
+            continue;
+        }
+        if let Some((m, _)) = jump_owner(f) {
+            if !v.contains(&(m as usize)) {
+                v.push(m as usize);
+            }
+        }
+    }
+    v
+}
+
+/// Our exports hooked AFTER the mod started (an overlay injected later: Overwolf, RTSS, OBS, ...):
+/// the game's calls then come through that tool and get the system loader, so frame generation
+/// stops. That cannot be undone safely while running (Streamline's own lookups would pass the
+/// tool too); it is logged once, loudly, naming the tool.
+pub fn check_late_hook() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if flipped() || !exports_hooked() || DONE.swap(true, SeqCst) {
+        return;
+    }
+    let who = jump_owner(vkGetInstanceProcAddr as *const () as usize)
+        .or_else(|| jump_owner(vkGetDeviceProcAddr as *const () as usize))
+        .map(|(_, p)| p.display().to_string())
+        .unwrap_or_else(|| "an unknown module".into());
+    log(&format!(
+        "COEXIST: our exported vkGetInstanceProcAddr / vkGetDeviceProcAddr were hooked by {who} AFTER this mod started: the game's Vulkan calls now pass that tool and frame generation may stop working. Start that tool before the game (or turn its in-game overlay off) so this mod can make room for it at start-up"
+    ));
 }
 
 /// Streamline, NGX, FidelityFX, Windows / the driver, or this DLL: they must reach the real loader.
-fn is_helper(ret: usize) -> bool {
+pub(crate) fn is_helper(ret: usize) -> bool {
     let Some((m, path)) = module_of(ret) else { return false };
     if m as usize == OUR_BASE.load(SeqCst) || Some(m) == module_of(is_helper as *const () as usize).map(|x| x.0) {
         return true;
@@ -315,6 +371,10 @@ pub fn prepare() -> Result<bool, String> {
 fn switch(test: bool) -> Result<bool, String> {
     let gi = vkGetInstanceProcAddr as *const () as usize;
     let tool = jump_owner(gi);
+    let tools = find_tools();
+    if !test {
+        let _ = TOOLS.set(tools.clone());
+    }
     log(&format!(
         "COEXIST: our exported vkGetInstanceProcAddr / vkGetDeviceProcAddr are hooked by another tool ({}) - Kiln's overlay does this; switching to coexist mode",
         tool.as_ref().map(|(_, p)| p.display().to_string()).unwrap_or_else(|| "unknown module".into())

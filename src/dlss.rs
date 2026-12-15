@@ -60,6 +60,11 @@ static O_RELEASE: AtomicUsize = AtomicUsize::new(0);
 static O_EVAL: AtomicUsize = AtomicUsize::new(0);
 /// set when our preset switch asked for the re-create; the next release is deferred
 static SWITCHING: AtomicBool = AtomicBool::new(false);
+/// our re-create requests since DLSS was last created through our create hook: one that did not
+/// reach it (another mod replaced that call, or the game did not re-create) stops instant
+/// switching, so DLSS is never re-created again and again
+static UNAPPLIED: AtomicU32 = AtomicU32::new(0);
+static NO_SWITCH: AtomicBool = AtomicBool::new(false);
 /// DLSS evaluates seen (executor thread), used to age deferred handles
 static EVALS: AtomicU64 = AtomicU64::new(0);
 /// old NGX feature handles waiting until the GPU is surely done with them: (handle, evals, time)
@@ -222,7 +227,7 @@ pub fn install(build: patch::Build) {
         return;
     }
     // the game function there (through another mod's hook at that call, if there is one)
-    let set_ui = build.locate(&l.set_ui).and_then(|s| patch::game_callee(base, size, s));
+    let set_ui = build.locate(&l.set_ui).and_then(|s| patch::game_callee(base, size, s)).or((build.callee(&l.set_ui) != 0).then(|| build.callee(&l.set_ui)));
     let Some(set_ui) = set_ui else {
         log("DLSS PRESET: NGX SetUI helper not found on this build -> feature off");
         return;
@@ -323,11 +328,15 @@ unsafe extern "system" fn h_create(cmd: usize, feature: usize, params: usize, ha
         }
         // the release of this command (if any) has happened by now
         SWITCHING.store(false, SeqCst);
+        UNAPPLIED.store(0, SeqCst);
         let code = code_of(p);
         let prev = APPLIED.swap(code, SeqCst);
         if prev != code {
             let what = if p == 0 { format!("Auto = {}", auto_text(class)) } else { name_of(p).to_string() };
             log(&format!("DLSS PRESET: DLSS created with preset {what}"));
+            if let Some(k) = kiln_preset() {
+                log(&format!("DLSS PRESET: Kiln's own DLSS preset setting is {k} (kiln\\kiln.json, graphics.dlssPreset): Kiln sets it inside DLSS after this mod, so Kiln's applies"));
+            }
         }
     });
     type F = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
@@ -418,7 +427,18 @@ unsafe extern "system" fn h_frame(fb: usize, u: usize, sizes: usize, r9: usize) 
         // APPLIED == MAX: no DLSS feature created since start -> the next create applies it anyway.
         // One switch at a time: wait until the previous old feature is released.
         let busy = SWITCHING.load(Relaxed) || PENDING.lock().map(|p| !p.is_empty()).unwrap_or(true);
-        if req == applied || applied == u32::MAX || busy || n.wrapping_sub(LAST_TRIGGER.load(Relaxed)) < 30 {
+        let since = n.wrapping_sub(LAST_TRIGGER.load(Relaxed));
+        if SWITCHING.load(Relaxed) && since > 600 && !NO_SWITCH.swap(true, SeqCst) {
+            // the game never released the old DLSS through our hook after our request
+            SWITCHING.store(false, SeqCst);
+            log("DLSS PRESET: the re-create we asked for did not happen (another mod may handle that DLSS call) -> instant preset switching off; a new preset applies when the game re-creates DLSS itself (resolution change, next start)");
+        }
+        if req == applied || applied == u32::MAX || busy || since < 30 || NO_SWITCH.load(Relaxed) {
+            return;
+        }
+        if UNAPPLIED.load(SeqCst) >= 1 {
+            NO_SWITCH.store(true, SeqCst);
+            log("DLSS PRESET: DLSS was re-created without passing our create hook (another mod may handle that DLSS call) -> instant preset switching off; a new preset applies when the game re-creates DLSS itself (resolution change, next start)");
             return;
         }
         // U: +0 mode (2 = DLSS), +0x10 DLSS context, +0x29 active, +0x2c "recreate" byte
@@ -431,6 +451,7 @@ unsafe extern "system" fn h_frame(fb: usize, u: usize, sizes: usize, r9: usize) 
             return;
         }
         LAST_TRIGGER.store(n, Relaxed);
+        UNAPPLIED.fetch_add(1, SeqCst);
         // SAFETY: byte inside the game's upscaler object, checked writable; written on the
         // render thread right before the game's own function reads it.
         SWITCHING.store(true, SeqCst);
@@ -462,7 +483,37 @@ static LIST: OnceLock<usize> = OnceLock::new();
 // Short, plain-language help shown for the row (one line per option).
 static DESC_NEW: &[u8] = b"Auto: M (L at Ultra Performance).\nM: 2nd-gen transformer model, costs a little performance.\nL: 2nd-gen transformer model, made for Ultra Performance.\nK: 1st-gen transformer model, faster.\nJ: like K, a little less ghosting, a little more flicker.";
 static DESC_OLD: &[u8] = b"Auto: K (recommended for RTX 20 / 30).\nK: 1st-gen transformer model.\nJ: like K, a little less ghosting, a little more flicker.\nM / L: 2nd-gen transformer model, much slower on RTX 20 / 30 (no FP8).";
+static DESC_KILN: &[u8] = b"Kiln's own DLSS preset setting is on and overrides this row (not with DLAA).\nTo choose the preset here, set Kiln's DLSS preset to default (Kiln launcher: Settings, Graphics; or kiln\\kiln.json, graphics.dlssPreset).";
 static DESC_UNKNOWN: &[u8] = b"Auto: NVIDIA's default (graphics card not recognised).\nM / L: 2nd-gen transformer model (L for Ultra Performance), for RTX 40 and newer.\nK: 1st-gen transformer model, recommended on RTX 20 / 30.\nJ: like K, a little less ghosting, a little more flicker.";
+
+/// Kiln's own DLSS preset setting (kiln\\kiln.json, section graphics, key dlssPreset), when it is
+/// set to a preset: Kiln then sets the preset hints inside DLSS after ours, so Kiln's applies.
+/// Read at most every 2 s (Kiln itself re-reads the file every 2 s).
+fn kiln_preset() -> Option<char> {
+    static CACHE: Mutex<Option<(std::time::Instant, Option<char>)>> = Mutex::new(None);
+    let mut g = CACHE.lock().ok()?;
+    if let Some((t, v)) = *g {
+        if t.elapsed() < std::time::Duration::from_secs(2) {
+            return v;
+        }
+    }
+    let v = std::fs::read_to_string(dirs().0.join("kiln").join("kiln.json")).ok().and_then(|t| kiln_preset_in(&t));
+    *g = Some((std::time::Instant::now(), v));
+    v
+}
+/// The dlssPreset value of the graphics section, if it is one letter (not "default").
+fn kiln_preset_in(text: &str) -> Option<char> {
+    let g = text.find("\"graphics\"")?;
+    let rest = &text[g..];
+    let k = rest.find("\"dlssPreset\"")?;
+    let after = rest[k + 12..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let v = &after[..after.find('"')?];
+    let mut c = v.chars();
+    match (c.next(), c.next()) {
+        (Some(l), None) if l.is_ascii_alphabetic() => Some(l.to_ascii_uppercase()),
+        _ => None,
+    }
+}
 
 /// Our "DLSS Preset" list, drawn with the game's generic list widget; `src` = the row above
 /// (its flags/enabled tail is copied so our row looks and behaves the same).
@@ -493,6 +544,7 @@ fn draw_row(src: usize) {
         *p.add(0xc00) = PRESETS.len() as u8;
         (p.add(0xc08) as *mut crate::game::UiStr).write_unaligned(crate::game::ui_str(b"DLSS Preset"));
         let desc = match gpu_class() {
+            _ if kiln_preset().is_some() => DESC_KILN,
             2 => DESC_NEW,
             1 => DESC_OLD,
             _ => DESC_UNKNOWN,
@@ -512,6 +564,13 @@ fn draw_row(src: usize) {
 }
 
 pub fn selftest() -> bool {
+    let kiln = kiln_preset_in(r#"{"ui":{"overlay":"on"},"graphics": {"fpsCap": 0, "dlssPreset" : "K"}}"#) == Some('K')
+        && kiln_preset_in(r#"{"graphics":{"dlssPreset":"default"}}"#).is_none()
+        && kiln_preset_in(r#"{"graphics":{}}"#).is_none();
+    if !kiln {
+        log("SELFTEST dlss: Kiln preset parsing FAILED");
+        return false;
+    }
     let ok_names = KEYS.iter().all(|k| k.to_bytes().starts_with(b"DLSS.Hint.Render.Preset."));
     let ok_tbl = PRESETS.len() == 5 && PRESETS.iter().all(|(v, _)| *v == 0 || (10..=13).contains(v));
     let auto_new = (0..6).all(|k| auto_value(0, k, 2) == if k == KEY_ULTRA_PERF { P_L } else { P_M });

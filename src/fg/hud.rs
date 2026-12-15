@@ -45,20 +45,55 @@ struct Track {
     playouts: HashMap<u64, u64>,
     sets: Vec<CompositeSet>,
     generation: u32,
+    /// descriptor set layouts seen: true = shaped like the composite (exactly bindings 0..=3,
+    /// one descriptor each, b3 a storage image), the only kind the replay may allocate from
+    set_layouts: HashMap<u64, bool>,
 }
 static TRACK: Mutex<Option<Track>> = Mutex::new(None);
 fn track<R>(f: impl FnOnce(&mut Track) -> R) -> Option<R> {
     let mut g = TRACK.lock().ok()?;
-    Some(f(g.get_or_insert_with(|| Track { views: HashMap::new(), playouts: HashMap::new(), sets: Vec::new(), generation: 0 })))
+    Some(f(g.get_or_insert_with(|| Track { views: HashMap::new(), playouts: HashMap::new(), sets: Vec::new(), generation: 0, set_layouts: HashMap::new() })))
 }
 /// lock-free "is this descriptor set the composite set?" check for vkCmdBindDescriptorSets
 /// (the game rewrites/reallocates these every frame and churns many while a map loads)
 static COMPOSITE_SETS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 /// frames skipped because the bound composite set was not (or no longer) tracked
 static MISSES: AtomicU64 = AtomicU64::new(0);
-/// the command buffer that just bound the composite set (+ what it bound)
-static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
-static PENDING_CMD: AtomicUsize = AtomicUsize::new(0);
+/// command buffers that just bound the composite set (+ what they bound): one entry per command
+/// buffer, so a mod or a second thread recording its own compute pass in between cannot make the
+/// replay use another command buffer's binding
+const NPEND: usize = 8;
+static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+/// lock-free copy of the command buffers in PENDING (checked on every bind / dispatch)
+static PENDING_CMDS: [AtomicUsize; NPEND] = [const { AtomicUsize::new(0) }; NPEND];
+fn pending_refresh(v: &[Pending]) {
+    for (i, c) in PENDING_CMDS.iter().enumerate() {
+        c.store(v.get(i).map(|p| p.cmd).unwrap_or(0), SeqCst);
+    }
+}
+fn pending_has(cmd: usize) -> bool {
+    cmd != 0 && PENDING_CMDS.iter().any(|c| c.load(Relaxed) == cmd)
+}
+fn pending_put(p: Pending) {
+    if let Ok(mut v) = PENDING.lock() {
+        v.retain(|q| q.cmd != p.cmd);
+        if v.len() >= NPEND {
+            v.remove(0);
+        }
+        v.push(p);
+        pending_refresh(&v);
+    }
+}
+fn pending_get(cmd: usize) -> Option<Pending> {
+    PENDING.lock().ok()?.iter().find(|p| p.cmd == cmd).cloned()
+}
+fn pending_take(cmd: usize) -> Option<Pending> {
+    let mut v = PENDING.lock().ok()?;
+    let i = v.iter().position(|p| p.cmd == cmd)?;
+    let p = v.remove(i);
+    pending_refresh(&v);
+    Some(p)
+}
 #[derive(Clone)]
 struct Pending {
     cmd: usize,
@@ -67,13 +102,17 @@ struct Pending {
     dyn_offsets: Vec<u32>,
 }
 static DISABLED: AtomicBool = AtomicBool::new(false);
+/// hud-less target creation failed: retried from this frame on (FRAME_NO), given up after 3 tries
+static RES_RETRY_AT: AtomicU64 = AtomicU64::new(0);
+static RES_FAILS: AtomicU32 = AtomicU32::new(0);
 pub static SWAP_W: AtomicU32 = AtomicU32::new(0);
 pub static SWAP_H: AtomicU32 = AtomicU32::new(0);
 /// vkGetPhysicalDeviceMemoryProperties as resolved for the game
 static GET_MEM_PROPS: AtomicUsize = AtomicUsize::new(0);
 
+/// No hud-less / UI images this session (failure, or fg_hud_tags=0 in the ini).
 pub(super) fn disabled() -> bool {
-    DISABLED.load(Relaxed)
+    DISABLED.load(Relaxed) || !super::cfg().hud_tags
 }
 
 thread_local! {
@@ -96,7 +135,10 @@ const H_UPDATE_SETS: usize = 3;
 const H_BIND_SETS: usize = 4;
 const H_DISPATCH: usize = 5;
 const H_BIND_PIPE: usize = 6;
-static HORIG: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+const H_SET_LAYOUT: usize = 7;
+const H_UPDATE_TMPL: usize = 8;
+const H_UPDATE_TMPL_KHR: usize = 9;
+static HORIG: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
 fn horig(i: usize) -> usize {
     HORIG[i].load(Acquire)
 }
@@ -114,10 +156,17 @@ pub fn wrap(name: &str, r: Pfn) -> Option<Pfn> {
         "vkCmdBindDescriptorSets" => (H_BIND_SETS, w_bind_sets as *const () as usize),
         "vkCmdDispatch" => (H_DISPATCH, w_dispatch as *const () as usize),
         "vkCmdBindPipeline" => (H_BIND_PIPE, w_bind_pipeline as *const () as usize),
+        "vkCreateDescriptorSetLayout" => (H_SET_LAYOUT, w_create_set_layout as *const () as usize),
+        "vkUpdateDescriptorSetWithTemplate" => (H_UPDATE_TMPL, w_update_tmpl as *const () as usize),
+        "vkUpdateDescriptorSetWithTemplateKHR" => (H_UPDATE_TMPL_KHR, w_update_tmpl_khr as *const () as usize),
         _ => return None,
     };
-    if r == w {
+    // our own function (another layer handed one of ours back): wrapping it would loop
+    if r == w || crate::in_own_module(r) {
         return Some(r);
+    }
+    if slot == H_DISPATCH && !super::cfg().hud_tags {
+        log("FG-HUD: off (fg_hud_tags=0 in ens-fg.ini): no hud-less / UI images for frame generation");
     }
     HORIG[slot].store(r, SeqCst);
     log(&format!("FG-HUD: wrapping {name} (Streamline fn {r:#x})"));
@@ -147,6 +196,8 @@ unsafe extern "system" fn w_create_view(dev: usize, ci: *const c_void, alloc: *c
                     track(|t| {
                         if t.views.len() < 100_000 {
                             t.views.insert(view, ViewInfo { image: u64_at(&b, 0x18), format: fmt });
+                        } else {
+                            cap_hit("image views");
                         }
                     });
                 }
@@ -191,6 +242,8 @@ unsafe extern "system" fn w_create_playout(dev: usize, ci: *const c_void, alloc:
                     track(|t| {
                         if t.playouts.len() < 50_000 {
                             t.playouts.insert(pl, first);
+                        } else {
+                            cap_hit("pipeline layouts");
                         }
                     });
                 }
@@ -200,11 +253,107 @@ unsafe extern "system" fn w_create_playout(dev: usize, ci: *const c_void, alloc:
     r
 }
 
+fn cap_hit(what: &str) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        log(&format!("FG-HUD: tracking limit reached ({what}): newer ones are not tracked, HUD separation may skip frames"));
+    }
+}
+
+/// VkDescriptorSetLayoutCreateInfo: flags @0x10, bindingCount @0x14, pBindings @0x18;
+/// VkDescriptorSetLayoutBinding (0x18): binding @0, type @4, count @8.
+unsafe extern "system" fn w_create_set_layout(dev: usize, ci: *const c_void, alloc: *const c_void, out: *mut u64) -> i32 {
+    type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
+    // SAFETY: Streamline's vkCreateDescriptorSetLayout, original arguments.
+    let r = unsafe { std::mem::transmute::<usize, F>(horig(H_SET_LAYOUT))(dev, ci, alloc, out) };
+    if r == 0 {
+        let _ = catch_unwind(|| {
+            let Some(sl) = safe_read_u64(out as usize).filter(|v| *v != 0) else { return };
+            let mut b = [0u8; 0x20];
+            let ok = safe_read(ci as usize, &mut b) && composite_shaped(u32_at(&b, 0x10), u32_at(&b, 0x14), u64_at(&b, 0x18) as usize);
+            track(|t| {
+                if t.set_layouts.len() < 50_000 {
+                    t.set_layouts.insert(sl, ok);
+                } else {
+                    cap_hit("descriptor set layouts");
+                }
+            });
+        });
+    }
+    r
+}
+
+/// Bindings 0, 1, 2, 3 with one descriptor each (b0 a uniform buffer, b1/b2 sampled images, b3 a
+/// storage image), no layout flags (push descriptors / update-after-bind), and at most a few more
+/// bindings that are immutable samplers: only then does our replay set (2 bindings copied, 2
+/// written) fill every binding of the layout.
+fn composite_shaped(flags: u32, n: u32, pb: usize) -> bool {
+    if flags != 0 || !(4..=8).contains(&n) || pb == 0 {
+        return false;
+    }
+    let mut ty = [u32::MAX; 4];
+    for k in 0..n as usize {
+        let mut e = [0u8; 0x18];
+        if !safe_read(pb + k * 0x18, &mut e) {
+            return false;
+        }
+        let (bi, t, c) = (u32_at(&e, 0) as usize, u32_at(&e, 4), u32_at(&e, 8));
+        if bi >= 4 {
+            // VK_DESCRIPTOR_TYPE_SAMPLER with pImmutableSamplers: needs no write
+            if t != 0 || u64_at(&e, 0x10) == 0 {
+                return false;
+            }
+            continue;
+        }
+        if c != 1 || ty[bi] != u32::MAX {
+            return false;
+        }
+        ty[bi] = t;
+    }
+    matches!(ty[0], 6 | 8) && matches!(ty[1], 1 | 2) && matches!(ty[2], 1 | 2) && ty[3] == 3
+}
+
+/// The game (or a mod) rewrote a tracked composite set in a way we do not parse: forget it.
+fn forget_set(set: u64) {
+    if set == 0 || !COMPOSITE_SETS.iter().any(|s| s.load(Relaxed) == set) {
+        return;
+    }
+    track(|t| {
+        t.sets.retain(|c| c.set != set);
+        refresh_slots(t);
+    });
+}
+
+unsafe extern "system" fn w_update_tmpl(dev: usize, set: u64, tmpl: u64, data: *const c_void) {
+    let _ = catch_unwind(|| forget_set(set));
+    type F = unsafe extern "system" fn(usize, u64, u64, *const c_void);
+    // SAFETY: Streamline's vkUpdateDescriptorSetWithTemplate, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(horig(H_UPDATE_TMPL))(dev, set, tmpl, data) }
+}
+unsafe extern "system" fn w_update_tmpl_khr(dev: usize, set: u64, tmpl: u64, data: *const c_void) {
+    let _ = catch_unwind(|| forget_set(set));
+    type F = unsafe extern "system" fn(usize, u64, u64, *const c_void);
+    // SAFETY: Streamline's vkUpdateDescriptorSetWithTemplateKHR, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(horig(H_UPDATE_TMPL_KHR))(dev, set, tmpl, data) }
+}
+
 /// VkWriteDescriptorSet (0x40 bytes): dstSet @0x10, dstBinding @0x18, count @0x20, type @0x24,
 /// pImageInfo @0x28 (sampler, view, layout: 0x18 each), pBufferInfo @0x30 (buffer, offset, range).
 unsafe extern "system" fn w_update_sets(dev: usize, nw: u32, pw: *const u8, nc: u32, pc: *const c_void) {
     if nw > 0 && !pw.is_null() && !DISABLED.load(Relaxed) && SWAP_FMT.load(Relaxed) == 64 {
         let _ = catch_unwind(|| scan_writes(nw, pw as usize));
+    }
+    // VkCopyDescriptorSet (0x38): dstSet @0x20, dstBinding @0x28 -- a copy into a tracked set
+    // changes it behind our back
+    if nc > 0 && !pc.is_null() && !DISABLED.load(Relaxed) {
+        let _ = catch_unwind(|| {
+            for k in 0..nc.min(1024) as usize {
+                let mut b = [0u8; 0x30];
+                if safe_read(pc as usize + k * 0x38, &mut b) && u32_at(&b, 0x28) < 4 {
+                    forget_set(u64_at(&b, 0x20));
+                }
+            }
+        });
     }
     type F = unsafe extern "system" fn(usize, u32, *const u8, u32, *const c_void);
     // SAFETY: Streamline's vkUpdateDescriptorSets, original arguments.
@@ -334,12 +483,9 @@ unsafe extern "system" fn w_bind_sets(cmd: usize, bp: u32, layout: u64, first: u
                         d.push(u32::from_le_bytes(b));
                     }
                 }
-                if let Ok(mut g) = PENDING.lock() {
-                    *g = Some(Pending { cmd, layout, set: s0, dyn_offsets: d });
-                }
-                PENDING_CMD.store(cmd, SeqCst);
-            } else if PENDING_CMD.load(Relaxed) == cmd {
-                PENDING_CMD.store(0, SeqCst);
+                pending_put(Pending { cmd, layout, set: s0, dyn_offsets: d });
+            } else if pending_has(cmd) {
+                pending_take(cmd);
             }
         });
     }
@@ -361,11 +507,11 @@ unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
     type F = unsafe extern "system" fn(usize, u32, u32, u32);
     // FPS overlay: drawn into the game's UI image right before the composite reads it, so it is
     // composited like the HUD and tagged as UI for frame generation.
-    if PENDING_CMD.load(Relaxed) == cmd && cmd != 0 && super::overlay::visible() {
+    if pending_has(cmd) && super::overlay::visible() {
         let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
         if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) {
             let _ = catch_unwind(|| {
-                let p = PENDING.lock().ok().and_then(|g| g.clone()).filter(|p| p.cmd == cmd)?;
+                let p = pending_get(cmd)?;
                 let (ui_img, layout) = track(|t| {
                     let cs = t.sets.iter().find(|c| c.set == p.set)?;
                     let w2 = cs.w[2]?;
@@ -380,12 +526,11 @@ unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
     }
     // SAFETY: Streamline's vkCmdDispatch, original arguments.
     unsafe { std::mem::transmute::<usize, F>(horig(H_DISPATCH))(cmd, x, y, z) };
-    if PENDING_CMD.load(Relaxed) == cmd && cmd != 0 {
-        PENDING_CMD.store(0, SeqCst);
+    if pending_has(cmd) {
+        let p = pending_take(cmd);
         let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
-        if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) && !DISABLED.load(Relaxed) {
-            let p = PENDING.lock().ok().and_then(|g| g.clone());
-            if let Some(p) = p.filter(|p| p.cmd == cmd) {
+        if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) && !disabled() {
+            if let Some(p) = p {
                 if catch_unwind(AssertUnwindSafe(|| replay(&p, x, y))).is_err() {
                     disable("panic in replay (caught)");
                 }
@@ -733,14 +878,31 @@ fn replay(p: &Pending, x: u32, y: u32) {
         return;
     };
     let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
+    if FRAME_NO.load(Relaxed) < RES_RETRY_AT.load(Relaxed) {
+        return; // the hud-less target failed recently: no HUD tags until the retry
+    }
+    let mut odd_layout = None;
     let Some((cs, set_layout, ui_img)) = track(|t| {
         let cs = *t.sets.iter().find(|c| c.set == p.set)?;
         let sl = *t.playouts.get(&p.layout)?;
+        // our replay set is allocated with this layout: it must be exactly the composite's shape
+        // (else some binding of it would stay unwritten -> undefined GPU reads)
+        if t.set_layouts.get(&sl) != Some(&true) {
+            odd_layout = Some((sl, t.set_layouts.get(&sl).copied()));
+            return None;
+        }
         let ui = t.views.get(&cs.w[2]?.view)?.image;
         t.views.get(&cs.w[1]?.view)?;
         Some((cs, sl, ui))
     })
     .flatten() else {
+        if let Some((sl, seen)) = odd_layout {
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Relaxed) < 3 {
+                log(&format!("FG-HUD: composite set layout {sl:#x} {} -> frame skipped (no replay)", if seen.is_some() { "is not the expected 4 bindings" } else { "was never seen created" }));
+            }
+            return;
+        }
         // transient (set churn during loading): skip this frame's HUD tags, keep the module on
         let n = MISSES.fetch_add(1, Relaxed) + 1;
         if n <= 3 || n % 1000 == 0 {
@@ -749,9 +911,17 @@ fn replay(p: &Pending, x: u32, y: u32) {
         return;
     };
     if !ensure_res(d, w, h) {
-        disable("could not create the hud-less target");
+        // often transient (out of video memory while a map loads): retried a few times
+        let n = RES_FAILS.fetch_add(1, Relaxed) + 1;
+        if n >= 3 {
+            disable("could not create the hud-less target (3 tries)");
+        } else {
+            RES_RETRY_AT.store(FRAME_NO.load(Relaxed) + 600, Relaxed);
+            log(&format!("FG-HUD: hud-less target could not be created (try {n}/3): HUD separation off for ~600 frames, then retried"));
+        }
         return;
     }
+    RES_FAILS.store(0, Relaxed);
     let Ok(mut g) = RES.lock() else { return };
     let Some(r) = g.as_mut() else { return };
     let Some(our_set) = write_our_set(d, r, &cs, set_layout) else {
@@ -793,4 +963,36 @@ fn replay(p: &Pending, x: u32, y: u32) {
     super::fsr::HUD_IMAGE.store(hud.0, Relaxed);
     super::fsr::HUD_FRAME.store(FRAME_NO.load(Relaxed), Relaxed);
     super::tag_hud(p.cmd, hud, ui_img, cs.w[2].map(|w| w.view).unwrap_or(0), w, h);
+}
+
+/// Set-layout shape rule (composite_shaped) on hand-made VkDescriptorSetLayoutBinding arrays.
+pub(super) fn selftest() -> bool {
+    // (binding, type, count, immutable samplers)
+    let mk = |v: &[(u32, u32, u32, u64)]| -> Vec<u8> {
+        let mut b = vec![0u8; v.len() * 0x18];
+        for (i, &(bi, t, c, imm)) in v.iter().enumerate() {
+            let e = &mut b[i * 0x18..(i + 1) * 0x18];
+            e[0..4].copy_from_slice(&bi.to_le_bytes());
+            e[4..8].copy_from_slice(&t.to_le_bytes());
+            e[8..12].copy_from_slice(&c.to_le_bytes());
+            e[0x10..0x18].copy_from_slice(&imm.to_le_bytes());
+        }
+        b
+    };
+    let check = |v: &[(u32, u32, u32, u64)], flags: u32| {
+        let b = mk(v);
+        composite_shaped(flags, v.len() as u32, b.as_ptr() as usize)
+    };
+    let game = [(0, 8, 1, 0), (1, 2, 1, 0), (2, 2, 1, 0), (3, 3, 1, 0)];
+    let shuffled = [(3, 3, 1, 0), (1, 1, 1, 0), (0, 6, 1, 0), (2, 1, 1, 0)];
+    let ok = check(&game, 0)
+        && check(&shuffled, 0)
+        && check(&[(0, 8, 1, 0), (1, 2, 1, 0), (2, 2, 1, 0), (3, 3, 1, 0), (4, 0, 1, 0x1000)], 0)
+        && !check(&[(0, 8, 1, 0), (1, 2, 1, 0), (2, 2, 1, 0), (3, 3, 1, 0), (4, 2, 1, 0)], 0)
+        && !check(&[(0, 8, 1, 0), (1, 2, 1, 0), (2, 2, 2, 0), (3, 3, 1, 0)], 0)
+        && !check(&[(0, 8, 1, 0), (1, 2, 1, 0), (1, 2, 1, 0), (3, 3, 1, 0)], 0)
+        && !check(&[(0, 8, 1, 0), (1, 2, 1, 0), (2, 2, 1, 0)], 0)
+        && !check(&game, 1);
+    log(&format!("SELFTEST hud: set-layout shape={ok}"));
+    ok
 }

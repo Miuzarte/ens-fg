@@ -389,7 +389,9 @@ unsafe extern "system" fn h_aa(aa: usize, value: usize) -> usize {
 unsafe extern "system" fn h_vsync(list: usize, value: *mut u32) -> usize {
     type F = unsafe extern "system" fn(usize, *mut u32) -> usize;
     let orig = O_VSYNC.load(Acquire);
-    let action = catch_unwind(|| fg::vsync_action(read_u32(value as usize))).unwrap_or(fg::VsyncAction::PassThrough);
+    // another menu mod may call this widget with its own list: only the game's shape is changed
+    let shaped = writable(value as usize, 4) && writable(list + 0xc3c, 1);
+    let action = if shaped { catch_unwind(|| fg::vsync_action(read_u32(value as usize))).unwrap_or(fg::VsyncAction::PassThrough) } else { fg::VsyncAction::PassThrough };
     match action {
         fg::VsyncAction::PassThrough => {}
         fg::VsyncAction::Restore(before) => {

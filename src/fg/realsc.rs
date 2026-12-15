@@ -94,6 +94,29 @@ pub fn keep_old_scaling(ci: *const c_void, buf: &mut [u64; 13], st: &mut [u64; 4
 
 static LIVE: Mutex<Vec<Real>> = Mutex::new(Vec::new());
 
+/// The surfaces the game made swap-chains for (fg.rs, the game's own create; the last 8). Only
+/// real swap-chains on them are tracked, counted and ever destroyed by us: another mod's or
+/// tool's window is never touched.
+static GAME_SURFACES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+pub fn note_game_surface(surface: u64) {
+    if surface == 0 {
+        return;
+    }
+    if let Ok(mut g) = GAME_SURFACES.lock() {
+        if !g.contains(&surface) {
+            if g.len() >= 8 {
+                g.remove(0);
+            }
+            g.push(surface);
+        }
+    }
+}
+/// A create info for one of the game's surfaces.
+fn on_game_surface(ci: *const c_void) -> bool {
+    let s = if ci.is_null() { 0 } else { safe_read_u64(ci as usize + 0x18).unwrap_or(0) };
+    s != 0 && GAME_SURFACES.lock().map(|g| g.contains(&s)).unwrap_or(false)
+}
+
 type FnCreate = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
 type FnDestroy = unsafe extern "system" fn(usize, u64, *const c_void);
 
@@ -312,12 +335,14 @@ macro_rules! pair {
         unsafe extern "system" fn $c(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
             let mut buf = [0u64; 13];
             let mut st = [0u64; 4];
-            let ci = keep_old_scaling(ci, &mut buf, &mut st);
+            let ci = if on_game_surface(ci) { keep_old_scaling(ci, &mut buf, &mut st) } else { ci };
             // SAFETY: the real function this lookup path returned (non-zero: the wrapper is only
             // handed out after storing it), the caller's arguments (create info: the caller's, or
             // our copy of it with one struct added in front of its pNext, both alive for the call).
             let r = unsafe { std::mem::transmute::<usize, FnCreate>($rc.load(SeqCst))(dev, ci, al, out) };
-            if r == 0 {
+            if !on_game_surface(ci) {
+                // another window's swap-chain: not ours to track
+            } else if r == 0 {
                 note_created(dev, ci, out, $via);
             } else {
                 note_failed(ci, r, $via);
@@ -363,6 +388,9 @@ pub fn wrap_lookup(name: *const c_char, real: usize, instance_path: bool) -> usi
 
 /// For the export wrappers in fsr.rs (FidelityFX's imports).
 pub fn note_export_create(dev: usize, ci: *const c_void, out: *mut u64, r: i32) {
+    if !on_game_surface(ci) {
+        return;
+    }
     if r == 0 {
         note_created(dev, ci, out, "vulkan-1 export");
     } else {
@@ -375,7 +403,11 @@ pub fn note_export_create(dev: usize, ci: *const c_void, out: *mut u64, r: i32) 
 /// Returns how many were destroyed.
 pub fn destroy_orphans(keep: &[u64], why: &str) -> usize {
     let orphans: Vec<Real> = match LIVE.lock() {
-        Ok(g) => g.iter().filter(|r| !keep.contains(&r.handle)).copied().collect(),
+        // only the game's device (records exist only for the game's surfaces, see GAME_SURFACES)
+        Ok(g) => {
+            let dev = crate::DEVICE.load(SeqCst);
+            g.iter().filter(|r| !keep.contains(&r.handle) && (dev == 0 || r.dev == dev)).copied().collect()
+        }
         Err(_) => return 0,
     };
     if orphans.is_empty() {

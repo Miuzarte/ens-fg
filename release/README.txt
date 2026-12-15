@@ -85,7 +85,7 @@ Hotkeys (only while the game window is in front):
   F10  frame generation on / off (back to the last DLSS FG / FSR FG choice)
   F9   FPS overlay on / off ("60/240" = 60 frames rendered, 240 shown per second)
 Change them in Mods\EnshroudedFrameGen\ens-fg.ini (fg_hotkey, overlay_hotkey; hex
-virtual-key codes, e.g. 79 = F10).
+virtual-key codes, e.g. 79 = F10). With Shift, Ctrl or Alt held they do nothing.
 
 Latency: while frame generation is on, NVIDIA Reflex is always on, so the game's Reflex
 setting only offers On and On + Boost then; the game's FPS limit still applies. With frame
@@ -95,7 +95,8 @@ fg_reflex=0 in ens-fg.ini keeps the mod away from Reflex.
 
 HUD: with HDR on, the HUD stays sharp in generated frames (DLSS FG and FSR FG). With HDR
 off, the HUD is part of the image frame generation works on and can shimmer slightly
-during fast movement.
+during fast movement. If another mod's on-screen UI flickers with frame generation on,
+try fg_hud_tags=0 in ens-fg.ini.
 
 
 Settings file
@@ -106,6 +107,7 @@ comment above it. The menu and hotkeys write to it. Useful ones:
   fsr=0               no FSR FG; the AMD DLLs are never loaded
   dlssg=0             no DLSS FG
   dlss_preset_menu=0  no DLSS Preset row; DLSS is left untouched
+  fg_hud_tags=0       no separate HUD image for frame generation
   verbose=1           detailed logs for troubleshooting
 
 
@@ -123,9 +125,13 @@ Troubleshooting
     with Kiln, in the mod's folder in Kiln's library.
   * If anything the mod needs is missing or fails to start, it turns itself off and the
     game runs as without it.
-  * Crash guard: if a session with the mod ended within 15 seconds of the game starting
-    its graphics, the next start runs without the mod once and leaves the note file
-    ens-fg.crashed in the mod folder (ignore_crash_guard=1 disables this).
+  * Crash guard: if two sessions in a row ended within 15 seconds of the game starting its
+    graphics (a crash, or the game closed by force), the next start runs without the mod
+    once and leaves the note file ens-fg.crashed in the mod folder
+    (ignore_crash_guard=1 disables this).
+  * Other mods: the mod works next to mods that hook the same game code (it calls through
+    them) and logs them in ens-fg.log ("chained after another mod's hook", "HOOK WATCH:").
+  * DLSS Swapper: a DLSS DLL swapped in the game folder is used from the next start.
   * Game updates: the mod finds the game code it hooks by byte signatures. If an update
     changes that code, the affected feature (menu rows, frame generation, DLSS Preset)
     stays off and ens-fg.log says which one; the game itself keeps working.

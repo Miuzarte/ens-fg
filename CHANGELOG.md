@@ -6,7 +6,7 @@ version plus every version committed since the previous release tag
 
 ## [1.2.1] - unreleased
 
-Works together with other mods that hook the same game code, and with game update
+Works together with other mods that hook the same game code or Vulkan, and with game update
 2026-12-15 (build 27410447).
 
 ### Fixed
@@ -22,6 +22,35 @@ Works together with other mods that hook the same game code, and with game updat
   refusing"): the update moved one call so it can no longer be changed in one step. The mod
   now changes it before the game can run that code (before the game creates its Vulkan
   device); everywhere else it keeps the one-step change.
+- The HUD of generated frames could flicker when the game's HUD image was missed for a single
+  frame: the mod then switched the HUD images off for that frame and on again. A single missed
+  frame now keeps the HUD images; they are switched off only after 3 frames in a row.
+- HUD separation (HDR) is safer next to other mods and overlays that record their own compute
+  work: the mod keeps track of the game's composite pass per command buffer, forgets a pass
+  another tool changes with a descriptor copy or template, and only repeats the pass when its
+  descriptor layout is exactly the game's (else that frame keeps the HUD in the image and
+  ens-fg.log says why). Creating the hud-less image is retried a few times (for example when
+  video memory is short while loading) instead of switching HUD separation off for the
+  session at once.
+- Other mods and overlays that create their own Vulkan swap chain, window or device are left
+  alone: frame generation, the swap-chain fixes and the clean-up at device destruction only
+  act on the game's own window and device. A second device used to reset the mod's device
+  state.
+- Kiln and other tools that hook this mod's Vulkan exports: only calls coming from the tool that
+  did the hooking count as the game's own calls (before, any other DLL did). A tool that hooks
+  the exports after the game started is noted in ens-fg.log.
+- DLSS Preset: when another tool (such as Kiln's own DLSS preset setting) keeps overriding the
+  preset, the mod stops re-creating DLSS after one try instead of re-creating it again and
+  again. With Kiln's DLSS preset setting on, the row says that Kiln's setting is in charge.
+- The game's VSync setting is only read and changed when its memory is really there.
+- Hotkeys (F10, F9) no longer fire while Shift, Ctrl or Alt is held, so other tools' shortcuts
+  with the same key do not switch frame generation or the overlay.
+- DLSS Swapper and similar tools: a DLSS DLL swapped in the game folder (also to an older
+  version) is now used, recorded in ngx-sync.txt; before, only a newer one was taken.
+- Crash guard: one session that ended early (a crash, also of another mod, or the game closed by
+  force) no longer turns the mod off for the next start; two in a row do (for one start).
+- A Vulkan function that another layer hands back and that is one of this mod's own is never
+  wrapped a second time (that could loop).
 
 ### Added
 - Hook watch: every 2 seconds the mod checks that its game hooks are still in place. If a mod
@@ -29,7 +58,12 @@ Works together with other mods that hook the same game code, and with game updat
   removes its hook by restoring the game's call, the mod hooks that call again in front of it
   (at most 3 times per call). Taking a call back is only done where it cannot loop between two
   mods: if the other mod does call back into this mod, that inner call goes straight to the
-  game. Everything is logged with "HOOK WATCH:".
+  game. Calls are only taken back while the game is rendering, so a menu or loading screen
+  never counts as "bypassed". Everything is logged with "HOOK WATCH:".
+- ens-fg.log names other DLLs that resolve Vulkan through this mod's vulkan-1.dll (other mods,
+  overlays), once each.
+- fg_hud_tags=0 in ens-fg.ini gives frame generation no separate HUD image (for a mod whose
+  on-screen UI flickers with frame generation on).
 
 ## [1.2.0] - 2026-12-14
 
