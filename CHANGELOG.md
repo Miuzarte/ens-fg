@@ -4,7 +4,7 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
-## [1.2.1] - unreleased
+## [1.2.1] - 2026-12-15
 
 Works together with other mods that hook the same game code or Vulkan, and with game update
 2026-12-15 (build 27410447).
