@@ -821,6 +821,8 @@ struct Chain {
     w: u32,
     h: u32,
     hudless: bool,
+    /// swap-chain VkFormat (the hud-less image must have it)
+    fmt: u32,
     frame_id: u64,
     last_count: u64,
     last_present: Option<std::time::Instant>,
@@ -829,7 +831,7 @@ struct Chain {
 static CHAIN: Mutex<Option<Chain>> = Mutex::new(None);
 
 /// FidelityFX surface format of a swap-chain VkFormat (0 = not supported).
-fn surface_format(vkfmt: u32) -> u32 {
+pub(super) fn surface_format(vkfmt: u32) -> u32 {
     match vkfmt {
         37 => 10, // R8G8B8A8_UNORM
         43 => 12, // R8G8B8A8_SRGB
@@ -991,8 +993,10 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     }
     // frame generation context
     let hdr_cs = matches!(cs, 1000104002 | 1000104008); // extended sRGB linear / HDR10 ST2084
-    let hudless = fmt == 64 && !super::hud::disabled();
-    let hud = Hudless { h: hdr(T_FG_HUDLESS, std::ptr::null()), format: 17 };
+    // hud-less colour: HDR from the game's composite pass (hud.rs replay), SDR copied before the
+    // game's first UI pass; same format as the swap-chain either way
+    let hudless = !super::hud::disabled() && (fmt == 64 || (cs == 0 && surface_format(fmt) != 0));
+    let hud = Hudless { h: hdr(T_FG_HUDLESS, std::ptr::null()), format: surface_format(fmt) };
     let backend = Backend { h: hdr(T_BACKEND_VK, if hudless { &hud.h } else { std::ptr::null() }), dev, pd, gdpa: s.gdpa };
     let fver = Version { h: hdr(T_FG_VERSION, &backend.h), version: FG_VERSION };
     let mut fdesc = FgCreate {
@@ -1019,7 +1023,7 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     FG_CTX.store(fg_ctx, SeqCst);
     let set_hdr_fn = fs.set_hdr;
     if let Ok(mut g) = CHAIN.lock() {
-        *g = Some(Chain { handle: sc, sc_ctx, fg_ctx, f: fs, w, h, hudless, frame_id: 0, last_count: 0, last_present: None, gen_logged: 0 });
+        *g = Some(Chain { handle: sc, sc_ctx, fg_ctx, f: fs, w, h, hudless, fmt, frame_id: 0, last_count: 0, last_present: None, gen_logged: 0 });
     }
     CHAIN_HANDLE.store(sc, SeqCst);
     ERRORS.store(0, SeqCst);
@@ -1334,9 +1338,15 @@ pub fn present(queue: usize, info: *const c_void, sc: u64) -> Option<i32> {
             generate = s >> 63 == 0;
         }
     }
-    // hud-less colour (HDR): only if hud.rs wrote it for this very frame
-    let hudless = if c.hudless && generate && HUD_FRAME.load(Relaxed) == super::hud::FRAME_NO.load(Relaxed) {
-        tex(HUD_IMAGE.load(Relaxed), 17, c.w, c.h, USAGE_UAV, STATE_UAV)
+    // hud-less colour: only if hud.rs wrote it for this very frame, in this swap-chain's format
+    // (HDR: left in GENERAL by a compute pass; SDR: SHADER_READ_ONLY after a copy, read-only)
+    let hfmt = super::hud::HUD_FMT.load(Relaxed);
+    let hudless = if c.hudless && generate && hfmt == c.fmt && HUD_FRAME.load(Relaxed) == super::hud::FRAME_NO.load(Relaxed) {
+        if super::hud::HUD_LAYOUT.load(Relaxed) == 1 {
+            tex(HUD_IMAGE.load(Relaxed), surface_format(hfmt), c.w, c.h, USAGE_UAV, STATE_UAV)
+        } else {
+            tex(HUD_IMAGE.load(Relaxed), surface_format(hfmt), c.w, c.h, 0, STATE_READ)
+        }
     } else {
         FfxRes::default()
     };

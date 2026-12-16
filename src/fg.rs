@@ -390,6 +390,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 const MAX_ERRORS: u32 = 200;
 /// swap-chain image format (from vkCreateSwapchainKHR)
 static SWAP_FMT: AtomicU32 = AtomicU32::new(0);
+fn swap_format() -> u32 {
+    SWAP_FMT.load(Relaxed)
+}
 
 fn with_frame<R>(f: impl FnOnce(&mut Frame, &Sl) -> R) -> Option<R> {
     let s = sl()?;
@@ -812,8 +815,8 @@ fn pre_present() {
                 submit(fr, s, &inp, 0, "upscaler hook");
             }
         }
-        // hud-less / UI were tagged before but not in the last frames (HUD replay missed, SDR, HUD
-        // separation off): set them to null so Streamline never reads an older UI image. A single
+        // hud-less / UI were tagged before but not in the last frames (HUD replay / SDR copy missed,
+        // HUD separation off): set them to null so Streamline never reads an older UI image. A single
         // missed frame is left alone: switching the tags off and on every few frames (a frame
         // where the composite was recorded on another thread, a loading hitch) makes the HUD of
         // generated frames flicker; the tagged images stay valid (the game reuses them).
@@ -1419,12 +1422,22 @@ unsafe extern "system" fn w_get_images(dev: usize, sc: u64, count: *mut u32, ima
         note_dead_use("vkGetSwapchainImagesKHR", sc);
         return VK_ERROR_OUT_OF_DATE_KHR;
     }
-    if fsr::owns(sc) {
-        return catch_unwind(|| fsr::get_images(dev, sc, count, images)).ok().flatten().unwrap_or(VK_ERROR_OUT_OF_DATE_KHR);
+    let r = if fsr::owns(sc) {
+        catch_unwind(|| fsr::get_images(dev, sc, count, images)).ok().flatten().unwrap_or(VK_ERROR_OUT_OF_DATE_KHR)
+    } else {
+        type F = unsafe extern "system" fn(usize, u64, *mut u32, *mut u64) -> i32;
+        // SAFETY: Streamline's vkGetSwapchainImagesKHR, original arguments.
+        unsafe { std::mem::transmute::<usize, F>(orig(W_GET_IMAGES))(dev, sc, count, images) }
+    };
+    // the images the game renders its frames into (SDR HUD separation finds its passes by them)
+    if (r == 0 || r == 5) && !images.is_null() && dev == crate::DEVICE.load(SeqCst) {
+        let _ = catch_unwind(|| {
+            let n = safe_read_u64(count as usize).map(|v| v as u32).unwrap_or(0).min(16) as usize;
+            let imgs: Vec<u64> = (0..n).filter_map(|k| safe_read_u64(images as usize + k * 8)).collect();
+            hud::note_backbuffers(&imgs);
+        });
     }
-    type F = unsafe extern "system" fn(usize, u64, *mut u32, *mut u64) -> i32;
-    // SAFETY: Streamline's vkGetSwapchainImagesKHR, original arguments.
-    unsafe { std::mem::transmute::<usize, F>(orig(W_GET_IMAGES))(dev, sc, count, images) }
+    r
 }
 
 /// Streamline swap-chains the game created and has not destroyed yet (a retired one the game
@@ -1758,10 +1771,12 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
     // SAFETY: Streamline's vkCreateSwapchainKHR, original arguments.
     let _ = catch_unwind(|| {
-        // VkSwapchainCreateInfoKHR: sType 1000001000 @0, imageFormat @0x24
-        let mut b = [0u8; 0x28];
+        // VkSwapchainCreateInfoKHR: sType 1000001000 @0, imageFormat @0x24, imageColorSpace @0x28
+        let mut b = [0u8; 0x2c];
         if safe_read(ci as usize, &mut b) && u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) == 1000001000 {
-            SWAP_FMT.store(u32::from_le_bytes(b[0x24..0x28].try_into().unwrap_or_default()), Relaxed);
+            let fmt = u32::from_le_bytes(b[0x24..0x28].try_into().unwrap_or_default());
+            SWAP_FMT.store(fmt, Relaxed);
+            hud::note_swapchain(fmt, u32::from_le_bytes(b[0x28..0x2c].try_into().unwrap_or_default()));
             let mut e = [0u8; 8];
             if safe_read(ci as usize + 0x2c, &mut e) {
                 hud::SWAP_W.store(u32::from_le_bytes(e[0..4].try_into().unwrap_or_default()), Relaxed);
@@ -2093,11 +2108,12 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
 
 // ------------------------------------------------------------------ DLSS evaluate hook
 /// Called by hud.rs right after the replayed composite: tag hud-less (ours) + the game's UI.
-fn tag_hud(cmd: usize, hudless: (u64, u64), ui_img: u64, ui_view: u64, w: u32, h: u32) {
+/// hud-less (+ UI image, 0 = none: SDR has no separate UI image) for this frame.
+fn tag_hud(cmd: usize, hudless: hud::HudImg, ui_img: u64, ui_view: u64, w: u32, h: u32) {
     if fsr::active() {
         return; // FidelityFX takes the hud-less image at present (fsr.rs), Streamline is idle
     }
-    let ui_info = IMAGES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&ui_img).copied()));
+    let ui_info = if ui_img == 0 { None } else { IMAGES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&ui_img).copied())) };
     with_frame(|fr, s| {
         if !ensure_token(fr, s) {
             return;
@@ -2123,14 +2139,14 @@ fn tag_hud(cmd: usize, hudless: (u64, u64), ui_img: u64, ui_view: u64, w: u32, h
         let (ui_usage, ui_flags) = ui_info.map(|i| (i.usage, i.flags)).unwrap_or((0x01 | 0x04 | 0x08 | 0x10, 0));
         // the UI buffer must have the back buffer's size (DLSS-G checklist); in the frames around
         // a resize it may not: then it is left out (null) rather than read out of bounds
-        let ui_fits = ui_info.is_none_or(|i| i.w == w && i.h == h);
-        if !ui_fits {
+        let ui_fits = ui_img != 0 && ui_info.is_none_or(|i| i.w == w && i.h == h);
+        if !ui_fits && ui_img != 0 {
             static LOGGED: AtomicU32 = AtomicU32::new(0);
             if LOGGED.fetch_add(1, Relaxed) < 5 {
                 log(&format!("FG-HUD: UI image {:?} does not match the swap-chain {w}x{h} -> UI not tagged this frame", ui_info.map(|i| (i.w, i.h))));
             }
         }
-        fr.hud_res = [res(hudless.0, hudless.1, 1, 64, 0x01 | 0x04 | 0x08, 0), res(ui_img, ui_view, 5, 37, ui_usage, ui_flags)];
+        fr.hud_res = [res(hudless.image, hudless.view, hudless.layout, hudless.fmt, hudless.usage, 0), res(ui_img, ui_view, 5, 37, ui_usage, ui_flags)];
         let ext = [0, 0, w, h];
         let tags = [
             ResourceTag { b: base(G_TAG, 1), resource: &fr.hud_res[0], ty: BUF_HUDLESS, lifecycle: LIFE_VALID_UNTIL_PRESENT, extent: ext },
@@ -2148,7 +2164,7 @@ fn tag_hud(cmd: usize, hudless: (u64, u64), ui_img: u64, ui_view: u64, w: u32, h
             note_err(fr, "slSetTagForFrame(hud-less/UI)", rc);
         } else {
             if fr.hud_frame == 0 {
-                log(&format!("FG-HUD: hud-less + UI tagged ({w}x{h}, hud-less img {:#x}, UI img {ui_img:#x}, UI usage {ui_usage:#x})", hudless.0));
+                log(&format!("FG-HUD: hud-less + UI tagged ({w}x{h}, hud-less img {:#x} format {}, UI img {ui_img:#x}{}, UI usage {ui_usage:#x})", hudless.image, hudless.fmt, if ui_img == 0 { " (none: SDR)" } else { "" }));
             }
             fr.hud_frame = fr.n.max(1);
         }

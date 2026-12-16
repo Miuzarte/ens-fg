@@ -10,7 +10,13 @@
 //! The game's UI image (b2) is tagged as UIColorAndAlpha (DLSS FG). FSR FG gets the hud-less
 //! image at present (fsr.rs) and keeps the HUD of generated frames from the real frame.
 //!
-//! In SDR there is no composite (the UI draws straight onto the swapchain): no HUD tags then.
+//! In SDR there is no composite (static analysis of build 27410447): the frame system composites
+//! only when the swap-chain colour space is not sRGB (frame object +0xdd8 = swap-chain +0x11,
+//! PrepareFrameCompositing 0x140912f70); in sRGB the scene and UI targets ARE the back buffer:
+//! post-processing writes it, then the UI renderer ("UiRenderPass#%d", 0x1411c88d0) draws onto
+//! it in render passes that LOAD it. So in SDR the frame without UI exists exactly once: right
+//! before the first render pass that loads a back-buffer image. There we copy it into our own
+//! image (same format) = the hud-less colour (section "SDR" below). There is no UI image in SDR.
 //! Every failure just disables this module for the session; depth/MV frame generation keeps
 //! working without it.
 use super::*;
@@ -138,7 +144,18 @@ const H_BIND_PIPE: usize = 6;
 const H_SET_LAYOUT: usize = 7;
 const H_UPDATE_TMPL: usize = 8;
 const H_UPDATE_TMPL_KHR: usize = 9;
-static HORIG: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+const H_RP: usize = 10;
+const H_RP2: usize = 11;
+const H_RP2K: usize = 12;
+const H_RP_DESTROY: usize = 13;
+const H_FB: usize = 14;
+const H_FB_DESTROY: usize = 15;
+const H_BEGIN_RP: usize = 16;
+const H_BEGIN_RP2: usize = 17;
+const H_BEGIN_RP2K: usize = 18;
+const H_BEGIN_R: usize = 19;
+const H_BEGIN_RK: usize = 20;
+static HORIG: [AtomicUsize; 21] = [const { AtomicUsize::new(0) }; 21];
 fn horig(i: usize) -> usize {
     HORIG[i].load(Acquire)
 }
@@ -159,6 +176,18 @@ pub fn wrap(name: &str, r: Pfn) -> Option<Pfn> {
         "vkCreateDescriptorSetLayout" => (H_SET_LAYOUT, w_create_set_layout as *const () as usize),
         "vkUpdateDescriptorSetWithTemplate" => (H_UPDATE_TMPL, w_update_tmpl as *const () as usize),
         "vkUpdateDescriptorSetWithTemplateKHR" => (H_UPDATE_TMPL_KHR, w_update_tmpl_khr as *const () as usize),
+        // SDR: render passes / framebuffers (which pass loads a back-buffer image, in which layout)
+        "vkCreateRenderPass" => (H_RP, w_create_rp as *const () as usize),
+        "vkCreateRenderPass2" => (H_RP2, w_create_rp2 as *const () as usize),
+        "vkCreateRenderPass2KHR" => (H_RP2K, w_create_rp2k as *const () as usize),
+        "vkDestroyRenderPass" => (H_RP_DESTROY, w_destroy_rp as *const () as usize),
+        "vkCreateFramebuffer" => (H_FB, w_create_fb as *const () as usize),
+        "vkDestroyFramebuffer" => (H_FB_DESTROY, w_destroy_fb as *const () as usize),
+        "vkCmdBeginRenderPass" => (H_BEGIN_RP, w_begin_rp as *const () as usize),
+        "vkCmdBeginRenderPass2" => (H_BEGIN_RP2, w_begin_rp2 as *const () as usize),
+        "vkCmdBeginRenderPass2KHR" => (H_BEGIN_RP2K, w_begin_rp2k as *const () as usize),
+        "vkCmdBeginRendering" => (H_BEGIN_R, w_begin_r as *const () as usize),
+        "vkCmdBeginRenderingKHR" => (H_BEGIN_RK, w_begin_rk as *const () as usize),
         _ => return None,
     };
     // our own function (another layer handed one of ours back): wrapping it would loop
@@ -190,6 +219,7 @@ unsafe extern "system" fn w_create_view(dev: usize, ci: *const c_void, alloc: *c
             let mut b = [0u8; 0x28];
             let view = safe_read_u64(out as usize).unwrap_or(0);
             if view != 0 && safe_read(ci as usize, &mut b) && u32_at(&b, 0) == 15 {
+                sdr_note_view(view, u64_at(&b, 0x18));
                 let fmt = u32_at(&b, 0x24);
                 // only the formats the composite uses
                 if matches!(fmt, 37 | 64 | 97) {
@@ -212,6 +242,7 @@ unsafe extern "system" fn w_destroy_view(dev: usize, view: u64, alloc: *const c_
     // recreates its render targets on map load / resolution change; using a stale capture would
     // hand the driver a freed view)
     let _ = catch_unwind(|| {
+        sdr_forget_view(view);
         track(|t| {
             t.views.remove(&view);
             let refs = |c: &CompositeSet| c.w.iter().any(|w| w.map(|w| w.view == view).unwrap_or(false));
@@ -559,6 +590,7 @@ pub(super) struct Dev {
     pub(super) bind_buf: usize,
     pub(super) update_buffer: usize,
     pub(super) copy_buf_img: usize,
+    copy_image: usize,
 }
 static DEV: OnceLock<Option<Dev>> = OnceLock::new();
 pub(super) fn dev() -> Option<&'static Dev> {
@@ -587,8 +619,9 @@ pub(super) fn dev() -> Option<&'static Dev> {
             bind_buf: g(c"vkBindBufferMemory"),
             update_buffer: g(c"vkCmdUpdateBuffer"),
             copy_buf_img: g(c"vkCmdCopyBufferToImage"),
+            copy_image: g(c"vkCmdCopyImage"),
         };
-        let all = [v.create_image, v.destroy_image, v.mem_req, v.alloc_mem, v.free_mem, v.bind_mem, v.create_view, v.destroy_view, v.create_pool, v.alloc_sets, v.clear, v.barrier, v.create_buffer, v.buf_req, v.bind_buf, v.update_buffer, v.copy_buf_img];
+        let all = [v.create_image, v.destroy_image, v.mem_req, v.alloc_mem, v.free_mem, v.bind_mem, v.create_view, v.destroy_view, v.create_pool, v.alloc_sets, v.clear, v.barrier, v.create_buffer, v.buf_req, v.bind_buf, v.update_buffer, v.copy_buf_img, v.copy_image];
         if all.contains(&0) || GET_MEM_PROPS.load(SeqCst) == 0 || crate::fg::PHYS_DEV.load(SeqCst) == 0 {
             log(&format!("FG-HUD: device functions missing ({all:x?}, memprops {:#x})", GET_MEM_PROPS.load(SeqCst)));
             return None;
@@ -607,6 +640,8 @@ struct Img {
 struct Res {
     w: u32,
     h: u32,
+    /// format of `hudless`: A2B10G10R10 (HDR replay) or the SDR swap-chain format (SDR copy)
+    fmt: u32,
     hudless: Img,
     clear_ui: Img,
     ui_cleared: bool,
@@ -735,10 +770,10 @@ pub fn on_present() {
     });
 }
 
-fn ensure_res(d: &Dev, w: u32, h: u32) -> bool {
+fn ensure_res(d: &Dev, w: u32, h: u32, fmt: u32) -> bool {
     let Ok(mut g) = RES.lock() else { return false };
     if let Some(r) = g.as_ref() {
-        if r.w == w && r.h == h {
+        if r.w == w && r.h == h && r.fmt == fmt {
             return true;
         }
     }
@@ -751,14 +786,17 @@ fn ensure_res(d: &Dev, w: u32, h: u32) -> bool {
         retired.push((retire_at, old.clear_ui));
         rings = old.rings;
     }
-    // hud-less: STORAGE | SAMPLED | TRANSFER_SRC ; transparent UI: SAMPLED | TRANSFER_DST
-    let Some(hudless) = make_image(d, w, h, 64, 0x08 | 0x04 | 0x01) else { return false };
+    // hud-less HDR: STORAGE | SAMPLED | TRANSFER_SRC (our compute pass writes it); SDR: TRANSFER_DST
+    // | SAMPLED | TRANSFER_SRC (a copy writes it; no storage: optional for SDR formats);
+    // transparent UI: SAMPLED | TRANSFER_DST
+    let usage = if fmt == 64 { 0x08 | 0x04 | 0x01 } else { 0x02 | 0x04 | 0x01 };
+    let Some(hudless) = make_image(d, w, h, fmt, usage) else { return false };
     let Some(clear_ui) = make_image(d, w, h, 37, 0x04 | 0x02) else {
         retired.push((retire_at, hudless));
         return false;
     };
-    log(&format!("FG-HUD: hud-less target {w}x{h} A2B10G10R10 + transparent UI image created"));
-    *g = Some(Res { w, h, hudless, clear_ui, ui_cleared: false, rings, retired });
+    log(&format!("FG-HUD: hud-less target {w}x{h} format {fmt} ({}) + transparent UI image created", if fmt == 64 { "HDR" } else { "SDR" }));
+    *g = Some(Res { w, h, fmt, hudless, clear_ui, ui_cleared: false, rings, retired });
     true
 }
 
@@ -910,7 +948,7 @@ fn replay(p: &Pending, x: u32, y: u32) {
         }
         return;
     };
-    if !ensure_res(d, w, h) {
+    if !ensure_res(d, w, h, 64) {
         // often transient (out of video memory while a map loads): retried a few times
         let n = RES_FAILS.fetch_add(1, Relaxed) + 1;
         if n >= 3 {
@@ -958,11 +996,454 @@ fn replay(p: &Pending, x: u32, y: u32) {
     });
     // make the result visible to whatever Streamline does with it (copy or sample)
     image_barrier(d, p.cmd, r.hudless.image, 1, 1, 0x40, 0x20 | 0x800, COMPUTE, ALL);
-    let hud = (r.hudless.image, r.hudless.view);
+    let hud = HudImg { image: r.hudless.image, view: r.hudless.view, fmt: 64, layout: 1, usage: 0x01 | 0x04 | 0x08 };
     drop(g);
-    super::fsr::HUD_IMAGE.store(hud.0, Relaxed);
-    super::fsr::HUD_FRAME.store(FRAME_NO.load(Relaxed), Relaxed);
+    publish(hud);
     super::tag_hud(p.cmd, hud, ui_img, cs.w[2].map(|w| w.view).unwrap_or(0), w, h);
+}
+
+/// The hud-less image of this frame as handed to Streamline / FidelityFX.
+#[derive(Clone, Copy)]
+pub(super) struct HudImg {
+    pub image: u64,
+    pub view: u64,
+    /// VkFormat
+    pub fmt: u32,
+    /// VkImageLayout it is left in (GENERAL after the HDR replay, SHADER_READ_ONLY after the SDR copy)
+    pub layout: u32,
+    /// VkImageUsageFlags it was created with
+    pub usage: u32,
+}
+/// format / layout of the hud-less image last written (fsr.rs describes it to FidelityFX)
+pub(super) static HUD_FMT: AtomicU32 = AtomicU32::new(0);
+pub(super) static HUD_LAYOUT: AtomicU32 = AtomicU32::new(0);
+fn publish(h: HudImg) {
+    HUD_FMT.store(h.fmt, Relaxed);
+    HUD_LAYOUT.store(h.layout, Relaxed);
+    super::fsr::HUD_IMAGE.store(h.image, Relaxed);
+    super::fsr::HUD_FRAME.store(FRAME_NO.load(Relaxed), Relaxed);
+}
+
+// ------------------------------------------------------------------ SDR
+// The swap-chain images the game renders to (from vkGetSwapchainImagesKHR as the game got them:
+// Streamline's or our FidelityFX swap-chain's), their views, and the framebuffers / dynamic
+// rendering passes that use those views. Right before the first pass of a frame that LOADS a
+// back-buffer image, the image is copied into our hud-less image. Lock-free slot arrays keep the
+// per-render-pass check cheap; the maps are only touched for back-buffer passes.
+
+/// current swap-chain is SDR (colour space sRGB non-linear: the game does not composite)
+static SDR: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy)]
+struct BbImage {
+    image: u64,
+    w: u32,
+    h: u32,
+    fmt: u32,
+}
+static BB: Mutex<Vec<BbImage>> = Mutex::new(Vec::new());
+const NSLOT: usize = 64;
+/// views of back-buffer images (+ the image of each)
+static BB_VIEWS: [AtomicU64; NSLOT] = [const { AtomicU64::new(0) }; NSLOT];
+static BB_VIEW_IMG: [AtomicU64; NSLOT] = [const { AtomicU64::new(0) }; NSLOT];
+/// framebuffers with a back-buffer view among their attachments
+static BB_FBS: [AtomicU64; NSLOT] = [const { AtomicU64::new(0) }; NSLOT];
+/// imageless framebuffers (their views come with each vkCmdBeginRenderPass)
+static IMAGELESS_FBS: [AtomicU64; NSLOT] = [const { AtomicU64::new(0) }; NSLOT];
+
+/// Reads the top-level struct the game passes to a Vulkan command it is calling right now. The
+/// driver reads the same memory right after us (the Vulkan spec requires it to be valid), so this
+/// is exactly as safe as the call itself, without a ReadProcessMemory per render pass.
+fn api_read<const N: usize>(p: usize) -> Option<[u8; N]> {
+    if p < 0x10000 {
+        return None;
+    }
+    let mut b = [0u8; N];
+    // SAFETY: see above; `p` is the pointer argument of the Vulkan call being made; N never
+    // exceeds the size of the documented struct read with it.
+    unsafe { std::ptr::copy_nonoverlapping(p as *const u8, b.as_mut_ptr(), N) };
+    Some(b)
+}
+/// render pass -> per attachment (loadOp, initialLayout); framebuffer -> (views, imageless)
+struct SdrTrack {
+    rps: HashMap<u64, Vec<(u32, u32)>>,
+    fbs: HashMap<u64, Vec<u64>>,
+}
+static SDR_TRACK: Mutex<Option<SdrTrack>> = Mutex::new(None);
+fn sdr_track<R>(f: impl FnOnce(&mut SdrTrack) -> R) -> Option<R> {
+    let mut g = SDR_TRACK.lock().ok()?;
+    Some(f(g.get_or_insert_with(|| SdrTrack { rps: HashMap::new(), fbs: HashMap::new() })))
+}
+/// FRAME_NO of the last SDR copy (one per frame)
+static SDR_DONE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// SDR copies skipped because the pass did not look right (logged a few times)
+static SDR_SKIPS: AtomicU32 = AtomicU32::new(0);
+
+const VK_LOAD: u32 = 0;
+const LAYOUT_UNDEFINED: u32 = 0;
+const LAYOUT_PREINIT: u32 = 8;
+
+fn slot_has(a: &[AtomicU64; NSLOT], v: u64) -> Option<usize> {
+    if v == 0 {
+        return None;
+    }
+    a.iter().position(|s| s.load(Relaxed) == v)
+}
+fn slot_put(a: &[AtomicU64; NSLOT], v: u64) -> Option<usize> {
+    if let Some(i) = slot_has(a, v) {
+        return Some(i);
+    }
+    let i = a.iter().position(|s| s.compare_exchange(0, v, SeqCst, Relaxed).is_ok());
+    if i.is_none() {
+        cap_hit("SDR back-buffer slots");
+    }
+    i
+}
+fn slot_clear(a: &[AtomicU64; NSLOT], v: u64) {
+    if let Some(i) = slot_has(a, v) {
+        let _ = a[i].compare_exchange(v, 0, SeqCst, Relaxed);
+    }
+}
+
+/// fg.rs: the game's swap-chain was (re)created with this format / colour space / size.
+pub(super) fn note_swapchain(fmt: u32, colour_space: u32) {
+    let sdr = colour_space == 0 && super::fsr::surface_format(fmt) != 0 && fmt != 64;
+    if SDR.swap(sdr, SeqCst) != sdr || !LOGGED_MODE.swap(true, Relaxed) {
+        log(&format!("FG-HUD: swap-chain format {fmt} colour space {colour_space} -> {}", if sdr { "SDR: hud-less image copied before the game's first UI pass" } else if fmt == 64 { "HDR: hud-less image from the game's composite pass" } else { "no HUD separation for this format" }));
+    }
+}
+static LOGGED_MODE: AtomicBool = AtomicBool::new(false);
+
+/// fg.rs: the images of a swap-chain as the game receives them.
+pub(super) fn note_backbuffers(images: &[u64]) {
+    let (w, h, fmt) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed), super::swap_format());
+    if let Ok(mut g) = BB.lock() {
+        // the images of an older swap-chain stay known until the game destroys their views
+        // (a pass can only find them through a view); a size check guards every copy anyway
+        g.retain(|b| !images.contains(&b.image));
+        for &i in images.iter().filter(|i| **i != 0) {
+            g.push(BbImage { image: i, w, h, fmt });
+        }
+        let n = g.len();
+        if n > 32 {
+            g.drain(..n - 32);
+        }
+    }
+}
+
+fn bb_image(image: u64) -> Option<BbImage> {
+    BB.lock().ok()?.iter().find(|b| b.image == image).copied()
+}
+
+fn sdr_note_view(view: u64, image: u64) {
+    if bb_image(image).is_some() {
+        if let Some(i) = slot_put(&BB_VIEWS, view) {
+            BB_VIEW_IMG[i].store(image, SeqCst);
+        }
+    }
+}
+fn sdr_forget_view(view: u64) {
+    if let Some(i) = slot_has(&BB_VIEWS, view) {
+        BB_VIEW_IMG[i].store(0, SeqCst);
+        let _ = BB_VIEWS[i].compare_exchange(view, 0, SeqCst, Relaxed);
+    }
+}
+fn view_image(view: u64) -> Option<u64> {
+    let i = slot_has(&BB_VIEWS, view)?;
+    Some(BB_VIEW_IMG[i].load(SeqCst)).filter(|i| *i != 0)
+}
+
+/// VkRenderPassCreateInfo: attachmentCount @0x14, pAttachments @0x18, VkAttachmentDescription
+/// 0x24 bytes (loadOp @0xc, initialLayout @0x1c); ...2: VkAttachmentDescription2 0x38 bytes
+/// (loadOp @0x1c, initialLayout @0x2c).
+fn note_rp(rp: u64, ci: usize, v2: bool) {
+    let mut b = [0u8; 0x20];
+    if rp == 0 || !safe_read(ci, &mut b) {
+        return;
+    }
+    let (n, pa) = (u32_at(&b, 0x14).min(16) as usize, u64_at(&b, 0x18) as usize);
+    let (size, lo, il) = if v2 { (0x38, 0x1c, 0x2c) } else { (0x24, 0xc, 0x1c) };
+    let mut atts = Vec::with_capacity(n);
+    for k in 0..n {
+        let mut e = [0u8; 0x38];
+        if !safe_read(pa + k * size, &mut e[..size]) {
+            return;
+        }
+        atts.push((u32_at(&e, lo), u32_at(&e, il)));
+    }
+    sdr_track(|t| {
+        if t.rps.len() < 20_000 {
+            t.rps.insert(rp, atts);
+        } else {
+            cap_hit("render passes");
+        }
+    });
+}
+
+unsafe extern "system" fn w_create_rp(dev: usize, ci: *const c_void, alloc: *const c_void, out: *mut u64) -> i32 {
+    type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
+    // SAFETY: Streamline's vkCreateRenderPass, original arguments.
+    let r = unsafe { std::mem::transmute::<usize, F>(horig(H_RP))(dev, ci, alloc, out) };
+    if r == 0 {
+        let _ = catch_unwind(|| note_rp(safe_read_u64(out as usize).unwrap_or(0), ci as usize, false));
+    }
+    r
+}
+unsafe extern "system" fn w_create_rp2(dev: usize, ci: *const c_void, alloc: *const c_void, out: *mut u64) -> i32 {
+    type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
+    // SAFETY: Streamline's vkCreateRenderPass2, original arguments.
+    let r = unsafe { std::mem::transmute::<usize, F>(horig(H_RP2))(dev, ci, alloc, out) };
+    if r == 0 {
+        let _ = catch_unwind(|| note_rp(safe_read_u64(out as usize).unwrap_or(0), ci as usize, true));
+    }
+    r
+}
+unsafe extern "system" fn w_create_rp2k(dev: usize, ci: *const c_void, alloc: *const c_void, out: *mut u64) -> i32 {
+    type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
+    // SAFETY: Streamline's vkCreateRenderPass2KHR, original arguments.
+    let r = unsafe { std::mem::transmute::<usize, F>(horig(H_RP2K))(dev, ci, alloc, out) };
+    if r == 0 {
+        let _ = catch_unwind(|| note_rp(safe_read_u64(out as usize).unwrap_or(0), ci as usize, true));
+    }
+    r
+}
+unsafe extern "system" fn w_destroy_rp(dev: usize, rp: u64, alloc: *const c_void) {
+    let _ = catch_unwind(|| sdr_track(|t| t.rps.remove(&rp)));
+    type F = unsafe extern "system" fn(usize, u64, *const c_void);
+    // SAFETY: Streamline's vkDestroyRenderPass, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(horig(H_RP_DESTROY))(dev, rp, alloc) }
+}
+
+/// VkFramebufferCreateInfo: flags @0x10 (1 = imageless), attachmentCount @0x20, pAttachments @0x28.
+unsafe extern "system" fn w_create_fb(dev: usize, ci: *const c_void, alloc: *const c_void, out: *mut u64) -> i32 {
+    type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
+    // SAFETY: Streamline's vkCreateFramebuffer, original arguments.
+    let r = unsafe { std::mem::transmute::<usize, F>(horig(H_FB))(dev, ci, alloc, out) };
+    if r == 0 {
+        let _ = catch_unwind(|| {
+            let fb = safe_read_u64(out as usize).unwrap_or(0);
+            let mut b = [0u8; 0x30];
+            if fb == 0 || !safe_read(ci as usize, &mut b) {
+                return;
+            }
+            if u32_at(&b, 0x10) & 1 != 0 {
+                slot_put(&IMAGELESS_FBS, fb); // the views come with vkCmdBeginRenderPass
+                return;
+            }
+            let (n, pa) = (u32_at(&b, 0x20).min(16) as usize, u64_at(&b, 0x28) as usize);
+            let views: Vec<u64> = (0..n).filter_map(|k| safe_read_u64(pa + k * 8)).collect();
+            if views.len() == n && views.iter().any(|v| slot_has(&BB_VIEWS, *v).is_some()) {
+                slot_put(&BB_FBS, fb);
+                sdr_track(|t| t.fbs.insert(fb, views));
+            }
+        });
+    }
+    r
+}
+unsafe extern "system" fn w_destroy_fb(dev: usize, fb: u64, alloc: *const c_void) {
+    let _ = catch_unwind(|| {
+        if slot_has(&BB_FBS, fb).is_some() {
+            slot_clear(&BB_FBS, fb);
+            sdr_track(|t| t.fbs.remove(&fb));
+        }
+        slot_clear(&IMAGELESS_FBS, fb);
+    });
+    type F = unsafe extern "system" fn(usize, u64, *const c_void);
+    // SAFETY: Streamline's vkDestroyFramebuffer, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(horig(H_FB_DESTROY))(dev, fb, alloc) }
+}
+
+/// Only while it can matter: SDR swap-chain, HUD separation on, frame generation selected, and
+/// not yet copied this frame.
+fn sdr_armed() -> bool {
+    SDR.load(Relaxed) && !disabled() && SDR_DONE.load(Relaxed) != FRAME_NO.load(Relaxed) && super::effective_backend() != 0
+}
+
+/// VkRenderPassBeginInfo: pNext @8, renderPass @0x10, framebuffer @0x18; pNext may carry
+/// VkRenderPassAttachmentBeginInfo (sType 1000108003: count @0x10, pAttachments @0x18).
+/// The back-buffer image this render pass begin uses, with (loadOp, layout at begin).
+fn begin_rp(info: usize) -> Option<(u64, u32, u32)> {
+    let b = api_read::<0x20>(info)?;
+    if u32_at(&b, 0) != 43 {
+        return None;
+    }
+    let (rp, fb) = (u64_at(&b, 0x10), u64_at(&b, 0x18));
+    // views: from the framebuffer, or (imageless) from the begin info; any other framebuffer has
+    // no back-buffer view: nothing more is read
+    let views: Vec<u64> = if slot_has(&BB_FBS, fb).is_some() {
+        sdr_track(|t| t.fbs.get(&fb).cloned()).flatten()?
+    } else if slot_has(&IMAGELESS_FBS, fb).is_none() {
+        return None;
+    } else {
+        let mut next = u64_at(&b, 8) as usize;
+        let mut found = Vec::new();
+        for _ in 0..8 {
+            let mut h = [0u8; 0x20];
+            if next == 0 || !safe_read(next, &mut h) {
+                break;
+            }
+            if u32_at(&h, 0) == 1000108003 {
+                let (n, pa) = (u32_at(&h, 0x10).min(16) as usize, u64_at(&h, 0x18) as usize);
+                found = (0..n).filter_map(|k| safe_read_u64(pa + k * 8)).collect();
+                break;
+            }
+            next = u64_at(&h, 8) as usize;
+        }
+        if !found.iter().any(|v| slot_has(&BB_VIEWS, *v).is_some()) {
+            return None;
+        }
+        found
+    };
+    let Some(atts) = sdr_track(|t| t.rps.get(&rp).cloned()).flatten() else {
+        sdr_skip(&format!("render pass {rp:#x} not tracked"));
+        return None;
+    };
+    views.iter().enumerate().find_map(|(k, v)| {
+        let img = view_image(*v)?;
+        let &(load, layout) = atts.get(k)?;
+        Some((img, load, layout))
+    })
+}
+
+/// VkRenderingInfo (sType 1000044000): flags @0x10 (RESUMING = 4), colorAttachmentCount @0x2c,
+/// pColorAttachments @0x30; VkRenderingAttachmentInfo 0x48 bytes: imageView @0x10,
+/// imageLayout @0x18, loadOp @0x2c.
+/// The back-buffer image this dynamic-rendering begin uses, with (loadOp, imageLayout).
+fn begin_r(info: usize) -> Option<(u64, u32, u32)> {
+    let b = api_read::<0x38>(info)?;
+    if u32_at(&b, 0) != 1000044000 || u32_at(&b, 0x10) & 4 != 0 {
+        return None;
+    }
+    let (n, pa) = (u32_at(&b, 0x2c).min(8) as usize, u64_at(&b, 0x30) as usize);
+    (0..n).find_map(|k| {
+        // pColorAttachments[k] of the same call (see api_read)
+        let a = api_read::<0x30>(pa + k * 0x48)?;
+        Some((view_image(u64_at(&a, 0x10))?, u32_at(&a, 0x2c), u32_at(&a, 0x18)))
+    })
+}
+
+fn sdr_skip(why: &str) {
+    let n = SDR_SKIPS.fetch_add(1, Relaxed) + 1;
+    if n <= 3 || n % 1000 == 0 {
+        log(&format!("FG-HUD: SDR: {why} -> no hud-less image this frame (#{n})"));
+    }
+}
+
+/// A pass on back-buffer image `img`: if it LOADS the image, what is in it now is the frame
+/// without UI -> copy it (once per frame). `layout` = the image's layout right now (the render
+/// pass's initialLayout / the dynamic-rendering imageLayout).
+fn capture(cmd: usize, img: u64, load: u32, layout: u32) {
+    if load != VK_LOAD {
+        return; // the game clears / overwrites the back buffer here: not the UI yet
+    }
+    let Some(bb) = bb_image(img) else { return };
+    let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
+    if layout == LAYOUT_UNDEFINED || layout == LAYOUT_PREINIT || bb.w != w || bb.h != h || w == 0 {
+        sdr_skip(&format!("back buffer {img:#x} {}x{} layout {layout} (swap-chain {w}x{h})", bb.w, bb.h));
+        return;
+    }
+    let frame = FRAME_NO.load(Relaxed);
+    let prev = SDR_DONE.load(Relaxed);
+    if prev == frame || SDR_DONE.compare_exchange(prev, frame, SeqCst, Relaxed).is_err() {
+        return; // another pass of this frame already took it
+    }
+    if FRAME_NO.load(Relaxed) < RES_RETRY_AT.load(Relaxed) {
+        return;
+    }
+    let Some(d) = dev() else {
+        disable("device functions unavailable");
+        return;
+    };
+    if !ensure_res(d, w, h, bb.fmt) {
+        let n = RES_FAILS.fetch_add(1, Relaxed) + 1;
+        if n >= 3 {
+            disable("could not create the SDR hud-less image (3 tries)");
+        } else {
+            RES_RETRY_AT.store(FRAME_NO.load(Relaxed) + 600, Relaxed);
+            log(&format!("FG-HUD: SDR hud-less image could not be created (try {n}/3): retried in ~600 frames"));
+        }
+        return;
+    }
+    RES_FAILS.store(0, Relaxed);
+    let Ok(g) = RES.lock() else { return };
+    let Some(r) = g.as_ref() else { return };
+    let hud = r.hudless;
+    drop(g);
+    const ALL: u32 = 0x10000;
+    const TRANSFER: u32 = 0x1000;
+    const MEM_R: u32 = 0x8000;
+    const MEM_W: u32 = 0x10000;
+    const T_READ: u32 = 0x800;
+    const T_WRITE: u32 = 0x1000;
+    const SHADER_READ: u32 = 0x20;
+    // back buffer: everything written so far (post-processing) -> copy source, and back again
+    image_barrier(d, cmd, img, layout, 6, MEM_W, T_READ, ALL, TRANSFER);
+    // ours: previous contents irrelevant; wait for last frame's readers (Streamline / FidelityFX)
+    image_barrier(d, cmd, hud.image, LAYOUT_UNDEFINED, 7, 0, T_WRITE, ALL, TRANSFER);
+    // VkImageCopy (0x44): srcSubresource @0 (aspect, mip, layer, count), srcOffset @0x10,
+    // dstSubresource @0x1c, dstOffset @0x2c, extent @0x38
+    let mut region = [0u32; 17];
+    region[0] = 1;
+    region[3] = 1;
+    region[7] = 1;
+    region[10] = 1;
+    region[14] = w;
+    region[15] = h;
+    region[16] = 1;
+    type FC = unsafe extern "system" fn(usize, u64, u32, u64, u32, u32, *const u32);
+    // SAFETY: Streamline's vkCmdCopyImage for this device; command buffer in recording state outside
+    // a render pass (we are in front of the game's vkCmdBeginRenderPass/Rendering on it); same
+    // format and size (our image was made from the swap-chain's); region outlives the call.
+    in_sl(|| unsafe { std::mem::transmute::<usize, FC>(d.copy_image)(cmd, img, 6, hud.image, 7, 1, region.as_ptr()) });
+    image_barrier(d, cmd, img, 6, layout, T_READ, MEM_R | MEM_W, TRANSFER, ALL);
+    image_barrier(d, cmd, hud.image, 7, 5, T_WRITE, SHADER_READ | T_READ, TRANSFER, ALL);
+    let hi = HudImg { image: hud.image, view: hud.view, fmt: bb.fmt, layout: 5, usage: 0x01 | 0x02 | 0x04 };
+    publish(hi);
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    if !FIRST.swap(true, Relaxed) {
+        log(&format!("FG-HUD: SDR: hud-less image copied before the first UI pass ({w}x{h} format {}, back buffer layout {layout})", bb.fmt));
+    }
+    super::tag_hud(cmd, hi, 0, 0, w, h);
+}
+
+unsafe extern "system" fn w_begin_rp(cmd: usize, info: *const c_void, contents: u32) {
+    if sdr_armed() {
+        let _ = catch_unwind(|| begin_rp(info as usize).map(|(i, l, y)| capture(cmd, i, l, y)));
+    }
+    type F = unsafe extern "system" fn(usize, *const c_void, u32);
+    // SAFETY: Streamline's vkCmdBeginRenderPass, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(horig(H_BEGIN_RP))(cmd, info, contents) }
+}
+unsafe extern "system" fn w_begin_rp2(cmd: usize, info: *const c_void, sub: *const c_void) {
+    if sdr_armed() {
+        let _ = catch_unwind(|| begin_rp(info as usize).map(|(i, l, y)| capture(cmd, i, l, y)));
+    }
+    type F = unsafe extern "system" fn(usize, *const c_void, *const c_void);
+    // SAFETY: Streamline's vkCmdBeginRenderPass2, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(horig(H_BEGIN_RP2))(cmd, info, sub) }
+}
+unsafe extern "system" fn w_begin_rp2k(cmd: usize, info: *const c_void, sub: *const c_void) {
+    if sdr_armed() {
+        let _ = catch_unwind(|| begin_rp(info as usize).map(|(i, l, y)| capture(cmd, i, l, y)));
+    }
+    type F = unsafe extern "system" fn(usize, *const c_void, *const c_void);
+    // SAFETY: Streamline's vkCmdBeginRenderPass2KHR, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(horig(H_BEGIN_RP2K))(cmd, info, sub) }
+}
+unsafe extern "system" fn w_begin_r(cmd: usize, info: *const c_void) {
+    if sdr_armed() {
+        let _ = catch_unwind(|| begin_r(info as usize).map(|(i, l, y)| capture(cmd, i, l, y)));
+    }
+    type F = unsafe extern "system" fn(usize, *const c_void);
+    // SAFETY: Streamline's vkCmdBeginRendering, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(horig(H_BEGIN_R))(cmd, info) }
+}
+unsafe extern "system" fn w_begin_rk(cmd: usize, info: *const c_void) {
+    if sdr_armed() {
+        let _ = catch_unwind(|| begin_r(info as usize).map(|(i, l, y)| capture(cmd, i, l, y)));
+    }
+    type F = unsafe extern "system" fn(usize, *const c_void);
+    // SAFETY: Streamline's vkCmdBeginRenderingKHR, original arguments.
+    unsafe { std::mem::transmute::<usize, F>(horig(H_BEGIN_RK))(cmd, info) }
 }
 
 /// Set-layout shape rule (composite_shaped) on hand-made VkDescriptorSetLayoutBinding arrays.
@@ -994,5 +1475,70 @@ pub(super) fn selftest() -> bool {
         && !check(&[(0, 8, 1, 0), (1, 2, 1, 0), (2, 2, 1, 0)], 0)
         && !check(&game, 1);
     log(&format!("SELFTEST hud: set-layout shape={ok}"));
-    ok
+    let sdr = selftest_sdr();
+    log(&format!("SELFTEST hud: SDR pass parsing={sdr}"));
+    ok && sdr
+}
+
+/// SDR: render-pass / framebuffer / dynamic-rendering structs as the driver gets them -> the
+/// back-buffer image, its loadOp and layout (fake handles; nothing is recorded).
+fn selftest_sdr() -> bool {
+    let (view, img, rp, rp2, fb) = (0x5d0_0001u64, 0x5d0_0002u64, 0x5d0_0003u64, 0x5d0_0004u64, 0x5d0_0005u64);
+    let Some(i) = slot_put(&BB_VIEWS, view) else { return false };
+    BB_VIEW_IMG[i].store(img, SeqCst);
+    // render pass 1: attachment 0 depth-ish (CLEAR, UNDEFINED), attachment 1 = back buffer (LOAD, COLOR_ATTACHMENT)
+    let mut a1 = [0u8; 0x24 * 2];
+    a1[0xc..0x10].copy_from_slice(&1u32.to_le_bytes());
+    a1[0x24 + 0xc..0x24 + 0x10].copy_from_slice(&0u32.to_le_bytes());
+    a1[0x24 + 0x1c..0x24 + 0x20].copy_from_slice(&2u32.to_le_bytes());
+    let mut ci = [0u8; 0x20];
+    ci[0..4].copy_from_slice(&38u32.to_le_bytes());
+    ci[0x14..0x18].copy_from_slice(&2u32.to_le_bytes());
+    ci[0x18..0x20].copy_from_slice(&(a1.as_ptr() as u64).to_le_bytes());
+    note_rp(rp, ci.as_ptr() as usize, false);
+    // render pass 2 (VkAttachmentDescription2): back buffer at 0, DONT_CARE
+    let mut a2 = [0u8; 0x38];
+    a2[0x1c..0x20].copy_from_slice(&2u32.to_le_bytes());
+    a2[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+    ci[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+    ci[0x18..0x20].copy_from_slice(&(a2.as_ptr() as u64).to_le_bytes());
+    note_rp(rp2, ci.as_ptr() as usize, true);
+    let fbviews = [0x5d0_0099u64, view];
+    slot_put(&BB_FBS, fb);
+    sdr_track(|t| t.fbs.insert(fb, fbviews.to_vec()));
+    let mut bi = [0u8; 0x40];
+    bi[0..4].copy_from_slice(&43u32.to_le_bytes());
+    bi[0x10..0x18].copy_from_slice(&rp.to_le_bytes());
+    bi[0x18..0x20].copy_from_slice(&fb.to_le_bytes());
+    let classic = begin_rp(bi.as_ptr() as usize) == Some((img, 0, 2));
+    // a framebuffer without back-buffer views: nothing
+    bi[0x18..0x20].copy_from_slice(&0x5d0_0077u64.to_le_bytes());
+    let other = begin_rp(bi.as_ptr() as usize).is_none();
+    // dynamic rendering: attachment 1 = back buffer (LOAD, COLOR_ATTACHMENT_OPTIMAL)
+    let mut atts = [0u8; 0x48 * 2];
+    atts[0x48 + 0x10..0x48 + 0x18].copy_from_slice(&view.to_le_bytes());
+    atts[0x48 + 0x18..0x48 + 0x1c].copy_from_slice(&2u32.to_le_bytes());
+    atts[0x48 + 0x2c..0x48 + 0x30].copy_from_slice(&0u32.to_le_bytes());
+    let mut ri = [0u8; 0x48];
+    ri[0..4].copy_from_slice(&1000044000u32.to_le_bytes());
+    ri[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+    ri[0x30..0x38].copy_from_slice(&(atts.as_ptr() as u64).to_le_bytes());
+    let dynamic = begin_r(ri.as_ptr() as usize) == Some((img, 0, 2));
+    ri[0x10..0x14].copy_from_slice(&4u32.to_le_bytes()); // RESUMING: not a new pass
+    let resumed = begin_r(ri.as_ptr() as usize).is_none();
+    let v2 = sdr_track(|t| t.rps.get(&rp2).cloned()).flatten() == Some(vec![(2, 2)]);
+    // clean up
+    sdr_forget_view(view);
+    slot_clear(&BB_FBS, fb);
+    sdr_track(|t| {
+        t.fbs.remove(&fb);
+        t.rps.remove(&rp);
+        t.rps.remove(&rp2);
+    });
+    let gone = begin_r({
+        ri[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+        ri.as_ptr() as usize
+    })
+    .is_none();
+    classic && other && dynamic && resumed && v2 && gone
 }

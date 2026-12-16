@@ -4,6 +4,20 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.2.2] - unreleased
+
+### Fixed
+- With HDR off (SDR), the HUD and text of generated frames flickered or smeared, with both
+  DLSS FG and FSR FG. In SDR the game draws its UI straight onto the swap-chain image, so
+  frame generation got no frame without the HUD and moved the HUD with the scene. The mod
+  now copies the finished scene before the game's first UI pass each frame and hands it to
+  DLSS FG and FSR FG as the HUD-less frame, as it already did with HDR on.
+- Switching HDR on or off in the game's settings now switches the HUD separation along with
+  it (HDR: composite replay, SDR: copy before the UI). FSR FG re-creates its swap chain with
+  the matching HUD-less format. If the copy cannot be made (unusual swap-chain sizes, another
+  tool changing the passes) that frame has no HUD-less image and ens-fg.log says why; the
+  game keeps running.
+
 ## [1.2.1] - 2026-12-15
 
 Works together with other mods that hook the same game code or Vulkan, and with game update

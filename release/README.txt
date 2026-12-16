@@ -93,10 +93,9 @@ generation off, the setting works as usual. On game versions without that settin
 switches Reflex on by itself.
 fg_reflex=0 in ens-fg.ini keeps the mod away from Reflex.
 
-HUD: with HDR on, the HUD stays sharp in generated frames (DLSS FG and FSR FG). With HDR
-off, the HUD is part of the image frame generation works on and can shimmer slightly
-during fast movement. If another mod's on-screen UI flickers with frame generation on,
-try fg_hud_tags=0 in ens-fg.ini.
+HUD: the HUD stays sharp in generated frames (DLSS FG and FSR FG), with HDR on and with
+HDR off. You can switch HDR in the game's settings at any time. If another mod's on-screen
+UI flickers with frame generation on, try fg_hud_tags=0 in ens-fg.ini.
 
 
 Settings file

@@ -55,9 +55,12 @@ prologues) to get the frame inputs (depth, motion vectors, camera), to add the m
 pass DLSS preset hints. FSR FG uses FidelityFX's frame-interpolation swap chain; the mod
 converts the game's motion vectors for it with a small compute shader.
 
-With HDR on, the mod reconstructs a HUD-less frame by replaying the game's final composite
-with an empty UI. Both backends get this frame plus the UI, so the HUD stays sharp in
-generated frames.
+The HUD stays sharp in generated frames with HDR on and off. With HDR on, the mod rebuilds a
+HUD-less frame by replaying the game's final composite with an empty UI, and hands both
+backends that frame plus the UI. With HDR off, the game draws its UI straight onto the
+swap-chain image. The mod copies that image before the first render pass that draws onto it
+each frame, so the copy holds the finished scene without the HUD. Switching HDR in the game
+re-creates the swap chain, and the mod picks the matching path from its colour space.
 
 All entry points catch panics. On any failure the mod falls back to plain pass-through, and
 the game keeps running.
