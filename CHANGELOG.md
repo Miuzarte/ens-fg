@@ -4,7 +4,7 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
-## [1.2.2] - unreleased
+## [1.2.2] - 2026-12-17
 
 ### Fixed
 - With HDR off (SDR), the HUD and text of generated frames flickered or smeared, with both
