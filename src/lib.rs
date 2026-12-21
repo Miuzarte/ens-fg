@@ -44,6 +44,7 @@ mod exports;
 mod fg;
 mod game;
 mod layout;
+mod mfg;
 mod patch;
 
 type HMODULE = *mut c_void;
@@ -260,15 +261,16 @@ fn sys() -> Option<&'static Sys> {
 struct Cfg {
     enabled: bool,
     dlssg: bool,
+    mfg_unlocker: bool,
     verbose: bool,
     ignore_crash_guard: bool,
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 16] = [
+const INI_KEYS: [(&str, &str, &str); 17] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
-    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX 40 and newer), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
+    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX 40 and newer, or RTX 30 with MFG-Unlocker), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
     ("fg_mode", "2", "# DLSS frame generation multiplier: 2..6 = 2x..6x (set by the graphics menu)"),
     ("fsr", "1", "# fsr=0 never offers FSR frame generation (no extra GPU queues, AMD FidelityFX DLLs not loaded)"),
     ("fg_hotkey", "79", "# frame generation on/off key, hex virtual-key code (79 = F10)"),
@@ -277,6 +279,7 @@ const INI_KEYS: [(&str, &str, &str); 16] = [
     ("dlss_preset", "0", "# DLSS preset: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
     ("dlss_preset_menu", "1", "# dlss_preset_menu=0 hides the DLSS Preset row and leaves DLSS completely untouched"),
     ("dlssg", "1", "# dlssg=0 does not load DLSS Frame Generation at all"),
+    ("mfg_unlocker", "1", "# mfg_unlocker=1 loads MFGUnlocker.dll from this folder before slInit (RTX 30 experimental DLSS FG, fixed 2x); missing DLL leaves the stock path unchanged"),
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
     ("fg_tag_copy", "0", "# advanced: fg_tag_copy=1 lets Streamline copy depth/motion vectors right away"),
@@ -322,7 +325,13 @@ fn read_cfg(fg: &Path) -> Cfg {
             .map(|(_, v)| v.trim() == "1")
             .unwrap_or(d)
     };
-    Cfg { enabled: get("enabled", true), dlssg: get("dlssg", true), verbose: get("verbose", false), ignore_crash_guard: get("ignore_crash_guard", false) }
+    Cfg {
+        enabled: get("enabled", true),
+        dlssg: get("dlssg", true),
+        mfg_unlocker: get("mfg_unlocker", true),
+        verbose: get("verbose", false),
+        ignore_crash_guard: get("ignore_crash_guard", false),
+    }
 }
 
 // ------------------------------------------------------------------ Streamline FFI (sl 2.14.16)
@@ -467,6 +476,10 @@ fn init_streamline(fg: &Path, cfg: &Cfg) -> Result<State, String> {
     if sl_init == 0 || sl_gipa == 0 {
         return Err("sl.interposer exports missing".into());
     }
+    // MFG-Unlocker's native RTX 30 path hooks slInit, the interposer's Vulkan device
+    // creation and the DLSS-G wrapper below Streamline. Load it while the interposer is
+    // present and before slInit so those hooks cover this host's complete startup.
+    mfg::prepare(fg, cfg.dlssg && cfg.mfg_unlocker);
     let fgw = wide(fg);
     let paths = [fgw.as_ptr()];
     let feats: Vec<u32> = if cfg.dlssg { vec![K_FEATURE_DLSS_G, K_FEATURE_REFLEX, K_FEATURE_PCL] } else { vec![K_FEATURE_REFLEX, K_FEATURE_PCL] };
@@ -503,6 +516,7 @@ fn init_streamline(fg: &Path, cfg: &Cfg) -> Result<State, String> {
     });
     log(&format!("slInit -> {r} (0 = eOk), features={feats:?}"));
     if r != 0 {
+        mfg::streamline_failed();
         return Err(format!("slInit failed with sl::Result {r}"));
     }
     if cfg.dlssg {
@@ -645,6 +659,19 @@ std::arch::global_asm!(
     gi = sym gipa_impl,
     gd = sym gdpa_impl,
 );
+// Device resolver returned only to the game. It keeps the host's device wrappers on a private
+// entry point rather than the public loader export.
+std::arch::global_asm!(
+    ".globl ens_fg_device_proc_thunk",
+    "ens_fg_device_proc_thunk:",
+    "mov r8, [rsp]",
+    "jmp {gd}",
+    gd = sym gdpa_impl,
+);
+
+extern "system" {
+    fn ens_fg_device_proc_thunk();
+}
 
 /// Two copies of this DLL in one process (Kiln's library copy and the one in the game folder, or
 /// a package Kiln split): the one a by-name lookup of "vulkan-1.dll" finds is the one the game
@@ -777,10 +804,7 @@ pub(crate) unsafe fn game_gipa(instance: usize, name: *const c_char) -> Pfn {
 }
 
 fn own_gdpa() -> Pfn {
-    extern "system" {
-        fn vkGetDeviceProcAddr(device: usize, name: *const c_char) -> Pfn;
-    }
-    vkGetDeviceProcAddr as *const () as usize
+    ens_fg_device_proc_thunk as *const () as usize
 }
 
 // ------------------------------------------------------------------ vkCreateDevice fix

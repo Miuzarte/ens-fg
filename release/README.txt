@@ -1,9 +1,10 @@
-EnshroudedFrameGen 1.2.0
+EnshroudedFrameGen 1.2.3
 ========================
 https://github.com/david-dorner/ens-fg
 
 Adds to Enshrouded:
-  * Frame Generation: Off / DLSS FG (2x - 6x) / FSR FG (AMD FidelityFX, 2x)
+  * Frame Generation: Off / DLSS FG (RTX 40+: 2x - 6x; RTX 30: experimental fixed 2x
+    through the bundled MFG-Unlocker v1.7.3) / FSR FG (AMD FidelityFX, 2x)
   * DLSS Preset selection: Auto / M / L / K / J, applied instantly
   * FPS overlay (top left): "game fps / shown fps", updated every second
 
@@ -15,13 +16,18 @@ Requirements
 ------------
   * Windows 10 / 11.
   * DLSS FG: NVIDIA GeForce RTX 40 series or newer (3x - 6x: RTX 50 series) and a
-    recent NVIDIA driver.
+    recent NVIDIA driver. On RTX 30, native DLSS FG is an experimental option through
+    MFG-Unlocker and is limited to fixed 2x in this version.
   * FSR FG: a graphics card with a Vulkan driver (it runs on the GPU like any shader).
   * DLSS Preset: an NVIDIA RTX card with DLSS or DLAA selected in the game.
 
-Tested on: GeForce RTX 5080. AMD and Intel graphics cards are untested; on them the mod
-either offers FSR FG or, if anything it needs does not start, turns itself off and the
-game runs normally.
+Tested on: GeForce RTX 5080 and the experimental RTX 30 path on GeForce RTX 3060 Ti
+(driver 32.0.16.2147). AMD and Intel graphics cards are untested; on them the mod either
+offers FSR FG or, if anything it needs does not start, turns itself off and the game runs
+normally.
+
+No OptiScaler is used. Do not also install MFG-Unlocker as winmm.dll, version.dll or any
+other proxy name. The copy in the mod folder is loaded by this mod's vulkan-1.dll.
 
 
 Install
@@ -32,12 +38,16 @@ Install
 3. Extract the whole zip into that folder. Afterwards it must look like this:
      enshrouded.exe
      vulkan-1.dll                     <- from the zip, next to enshrouded.exe
-     Mods\EnshroudedFrameGen\         <- from the zip: NVIDIA / AMD DLLs, licenses,
-                                         this README; settings and logs appear here
+     Mods\EnshroudedFrameGen\         <- from the zip: NVIDIA / AMD / MFG-Unlocker DLLs,
+                                         licenses, this README; settings and logs appear here
 4. Start the game.
 
 No game file is changed. DLSS (version 310.9.16) is loaded from the mod folder; if the
 game itself ever ships a newer DLSS, the newer one is used.
+
+MFGUnlocker.dll stays in Mods\EnshroudedFrameGen. Do not rename it or copy it beside
+enshrouded.exe. It is loaded explicitly by this package's only Vulkan proxy,
+vulkan-1.dll, after Streamline's interposer and before slInit.
 
 Mods\EnshroudedFrameGen also holds native.json and a second vulkan-1.dll. They are only
 for the Kiln launcher (below); the game never loads that copy.
@@ -97,6 +107,59 @@ HUD: the HUD stays sharp in generated frames (DLSS FG and FSR FG), with HDR on a
 HDR off. You can switch HDR in the game's settings at any time. If another mod's on-screen
 UI flickers with frame generation on, try fg_hud_tags=0 in ens-fg.ini.
 
+RTX 30 DLSS FG (MFG-Unlocker)
+-----------------------------
+This package ships an integration copy of the official MFGUnlocker.dll v1.7.3. No
+settings file is bundled; the usual ens-fg.ini is created on first start with the normal
+defaults, including FSR FG enabled. RTX 30 adds the experimental DLSS FG option fixed at
+2x. DLSS Preset Auto resolves to K on RTX 20/30. Native DLSS Super Resolution is provided
+by the game and Streamline; the DLSS quality setting remains available.
+
+1. Start the game with DLSS Super Resolution selected and Frame Generation Off. Confirm
+   native DLSS SR works; XeSS is not the target of this test.
+2. Open Settings > Graphics. With a working RTX 30 backend, "Frame Generation" lists
+   Off and "DLSS FG (experimental, 2x)". After the runtime evidence below is observed,
+   the entry changes to "DLSS FG". The mode list offers only 2x. The option is not
+   hand-enabled by editing a GPU name or by forcing a capability flag.
+3. Select DLSS FG and stay in gameplay for several seconds. Check
+   Mods\EnshroudedFrameGen\ens-fg.log for these stages:
+
+     MFG: companion ... version 1.7.3.5
+     MFG: status query ok: ... backendOwner=1 duplicateSuppressed=0 ...
+     slInit -> 0 (0 = eOk), ...
+     FG: MFG-Unlocker RTX 30 route is active: multiplier capped at 2x ...
+     MFG: runtime evidence observed: Streamline reported ... presented frames ...
+         ... on two samples; fixed 2x is active
+
+   The first lines show that MFG-Unlocker loaded and claims its backend. "Streamline
+   accepted DLSSG options" only means the request was accepted. "Runtime evidence"
+   requires two per-frame status samples reporting at least two presented frames: the
+   real frame plus a generated one. Only time with the game in the foreground counts:
+   Streamline pauses DLSS-G when its window loses focus, and switching back resumes it.
+   If the evidence is not seen within 10 seconds of focused game time, DLSS FG is turned
+   Off for the session and ens-fg.log records the last sample.
+
+4. MFG-Unlocker writes its own runtime diagnostics as RTXMFG-*.log beside
+   enshrouded.exe (and RTXMFG-Universal.status.json). Its adapter verification, provider
+   selection, startup admission and Feature Create results are complementary to
+   ens-fg.log. Keep these files if the option is missing or the result is wrong.
+
+The packaged MFGUnlocker.dll is the official v1.7.3 binary with only its optional graphics
+overlay disabled. The overlay conflicts with this mod's Vulkan proxy and is not needed by
+the RTX 30 backend. MFG-Unlocker's own menu and "DLSSG" debug HUD are therefore not shown.
+Use the game's Frame Generation and DLSS Preset rows provided by ens-fg.
+The mod checks this copy's SHA-256 before loading it. Do not replace it with the unmodified
+MFG-Unlocker release, even with the same version number: the stock copy is rejected and
+the RTX 30 option stays unavailable.
+
+To return to the stock path, set mfg_unlocker=0 in ens-fg.ini or remove MFGUnlocker.dll.
+The stock RTX 40 path does not depend on the companion. On RTX 30 without a working
+companion, Streamline does not offer DLSS FG.
+
+Do not test 3x or higher in this build. The capability is capped at 2x because higher
+multipliers depend on MFG-Unlocker's generated-frame ring, SM86 program publication and
+pacing working together. They need separate validation after 2x is stable.
+
 
 Settings file
 -------------
@@ -105,6 +168,7 @@ comment above it. The menu and hotkeys write to it. Useful ones:
   enabled=0           the whole mod off (the game runs as without it)
   fsr=0               no FSR FG; the AMD DLLs are never loaded
   dlssg=0             no DLSS FG
+  mfg_unlocker=0      do not load MFGUnlocker.dll; keep the stock Streamline path
   dlss_preset_menu=0  no DLSS Preset row; DLSS is left untouched
   fg_hud_tags=0       no separate HUD image for frame generation
   verbose=1           detailed logs for troubleshooting
@@ -121,7 +185,8 @@ Vulkan loader and writes nothing.)
 Troubleshooting
 ---------------
   * Logs: Mods\EnshroudedFrameGen\ens-fg.log (the mod) and sl.log (NVIDIA Streamline);
-    with Kiln, in the mod's folder in Kiln's library.
+    with Kiln, in the mod's folder in Kiln's library. MFG-Unlocker additionally writes
+    RTXMFG-*.log and RTXMFG-Universal.status.json beside enshrouded.exe.
   * If anything the mod needs is missing or fails to start, it turns itself off and the
     game runs as without it.
   * Crash guard: if two sessions in a row ended within 15 seconds of the game starting its
@@ -137,16 +202,31 @@ Troubleshooting
   * Steam "Verify integrity of game files" may delete vulkan-1.dll; extract it again.
   * Frame Generation row missing: check ens-fg.log, e.g. for "CRASH GUARD" or a missing
     file.
+  * RTX 30 option missing: first check whether ens-fg.log says the MFGUnlocker.dll file,
+    version or SHA-256 was rejected, the backend was duplicate/suppressed, or slInit failed.
+    If the companion loaded, check its RTXMFG-*.log for adapter verification, provider
+    acceptance and startup admission, and check whether Streamline's
+    slIsFeatureSupported result was 0. Do not force the menu or GPU name.
+  * RTX 30 option turned itself off: ens-fg.log should have "MFG: runtime verification
+    failed" with the last frames_presented value. Keep ens-fg.log, sl.log and the
+    RTXMFG logs. F10 can request it again only after a new game start; the failed
+    session stays locked to avoid repeatedly creating a non-working feature.
 
 
 Credits / licenses
 ------------------
-This mod uses NVIDIA DLSS (Super Resolution and Frame Generation) and NVIDIA Streamline,
-and AMD FidelityFX Frame Generation. The NVIDIA and AMD files in Mods\EnshroudedFrameGen
-are unmodified, signed releases (Streamline SDK 2.14.16, DLSS SDK 310.9.16, FidelityFX
-SDK 2.4.0) distributed under their licenses: see Mods\EnshroudedFrameGen\licenses.
+This mod uses NVIDIA DLSS (Super Resolution and Frame Generation), NVIDIA Streamline,
+AMD FidelityFX Frame Generation, and the optional MFG-Unlocker v1.7.3. The NVIDIA and
+AMD files in Mods\EnshroudedFrameGen are unmodified, signed releases (Streamline SDK
+2.14.16, DLSS SDK 310.9.16, FidelityFX SDK 2.4.0). MFGUnlocker.dll is a derivative of
+the official v1.7.3 release with its optional overlay disabled by one three-byte patch.
+It is not Authenticode-signed; the official release zip/DLL and the integration copy are
+pinned by SHA-256 in the build and checked again at startup before the DLL is loaded. Its
+MIT licence and third-party notice are included. See Mods\EnshroudedFrameGen\licenses.
 
-The mod's own code is MIT-licensed; source: https://github.com/david-dorner/ens-fg
+The mod's own code is MIT-licensed. The upstream source is
+https://github.com/david-dorner/ens-fg; MFG-Unlocker is
+https://github.com/dashdogy/MFG-Unlocker.
 
 This mod is not affiliated with, sponsored or endorsed by Keen Games, NVIDIA or AMD.
 NVIDIA, GeForce RTX, DLSS, Reflex and Streamline are trademarks of NVIDIA Corporation.

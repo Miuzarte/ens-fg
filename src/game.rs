@@ -297,7 +297,10 @@ const FG_DESC_BOTH: &[u8] = b"Generates extra frames between rendered ones for s
 const FG_DESC_DLSS: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x to 6x.";
 const FG_DESC_FSR: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nFSR FG: AMD FidelityFX Frame Generation, 2x (DLSS Frame Generation needs a GeForce RTX 40 or newer).";
 const FG_DESC_NONE: &[u8] = b"Frame generation is not available on this graphics card / driver.";
+const FG_DESC_MFG: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: experimental NVIDIA DLSS Frame Generation for RTX 30, fixed at 2x.";
+const FG_NAME_DLSS_MFG: &[u8] = b"DLSS FG (experimental, 2x)";
 const MODE_DESC: &[u8] = b"Frames shown per rendered frame. Higher is smoother but adds a little latency and needs a high refresh rate display.";
+const MODE_DESC_MFG: &[u8] = b"Frames shown per rendered frame. The experimental RTX 30 mode is limited to 2x.";
 
 /// Draws one list row with the game's own widget: `entries` (value, name) into the leaked list
 /// buffer `l`, styled like the Anti-Aliasing row (`aa`). Returns the value after the user's input.
@@ -337,16 +340,25 @@ fn draw_fg_rows(aa: usize) {
     let (dlss, fsr) = (fg::dlss_available(), fg::fsr_available());
     let mut entries: Vec<(u32, &'static [u8])> = vec![(0, b"Off")];
     if dlss {
-        entries.push((1, b"DLSS FG"));
+        let name: &'static [u8] = if crate::mfg::active() && !crate::mfg::runtime_verified() {
+            FG_NAME_DLSS_MFG
+        } else {
+            b"DLSS FG"
+        };
+        entries.push((1, name));
     }
     if fsr {
         entries.push((2, b"FSR FG"));
     }
-    let desc = match (dlss, fsr) {
-        (true, true) => FG_DESC_BOTH,
-        (true, false) => FG_DESC_DLSS,
-        (false, true) => FG_DESC_FSR,
-        _ => FG_DESC_NONE,
+    let desc = if crate::mfg::active() {
+        FG_DESC_MFG
+    } else {
+        match (dlss, fsr) {
+            (true, true) => FG_DESC_BOTH,
+            (true, false) => FG_DESC_DLSS,
+            (false, true) => FG_DESC_FSR,
+            _ => FG_DESC_NONE,
+        }
     };
     let cur = fg::effective_backend();
     if let Some(v) = draw_list(leaked_list(&FG_LIST), aa, &entries, b"Frame Generation", desc, dlss || fsr, cur) {
@@ -356,14 +368,19 @@ fn draw_fg_rows(aa: usize) {
         }
     }
     if MENU_LOGGED.fetch_add(1, Relaxed) == 0 {
-        log(&format!("MENU: Frame Generation row drawn (DLSS FG={dlss} up to {}x, FSR FG={fsr}, current {cur})", fg::CAP_MAX_MULT.load(Relaxed)));
+        log(&format!(
+            "MENU: Frame Generation row drawn (DLSS FG={dlss} up to {}x, FSR FG={fsr}, current {cur}, MFG-Unlocker={})",
+            fg::CAP_MAX_MULT.load(Relaxed),
+            crate::mfg::status()
+        ));
     }
     if fg::effective_backend() == 1 {
         const NAMES: [&[u8]; 5] = [b"2x", b"3x", b"4x", b"5x", b"6x"];
         let max = fg::CAP_MAX_MULT.load(Relaxed).clamp(2, 6);
         let modes: Vec<(u32, &'static [u8])> = (2..=max).map(|m| (m, NAMES[m as usize - 2])).collect();
         let cur = fg::dlss_mult().min(max);
-        if let Some(v) = draw_list(leaked_list(&MODE_LIST), aa, &modes, b"Frame Generation Mode", MODE_DESC, true, cur) {
+        let desc = if crate::mfg::active() { MODE_DESC_MFG } else { MODE_DESC };
+        if let Some(v) = draw_list(leaked_list(&MODE_LIST), aa, &modes, b"Frame Generation Mode", desc, true, cur) {
             if v != cur {
                 log(&format!("MENU: Frame Generation Mode -> {v}x"));
                 fg::request_mult(v);
