@@ -7,15 +7,16 @@ version plus every version committed since the previous release tag
 ## [1.2.3] - 2026-12-22
 
 ### Added
-- DLSS Frame Generation on GeForce RTX 20 and RTX 30 cards, at 2x (experimental).
-- 3x - 6x DLSS Frame Generation on GeForce RTX 40 cards (experimental).
-- Both use the bundled MFG-Unlocker 1.7.3 by dashdogy. The mod loads it by itself, there is
-  nothing to install. The menu shows the options your card can use, as before.
-- Nothing changes on RTX 50, AMD, Intel and GTX cards: MFG-Unlocker is not loaded there.
-- The mod checks that generated frames really appear. If they do not, RTX 20 / 30 switch DLSS FG
-  off until the next start (FSR FG stays available), and RTX 40 goes back to 2x.
-- If the game closes early while MFG-Unlocker is loaded, the next start runs without it.
-- `mfg_unlocker=0` in `ens-fg.ini` never loads it.
+- Experimental: "DLSS FG Unlocker" switch in Settings > Graphics, only shown on GeForce RTX 20, 30
+  and 40 cards. It is off by default and needs a game restart.
+  - RTX 20 / 30: DLSS Frame Generation, 2x - 6x.
+  - RTX 40: 3x - 6x (2x works without it, as before).
+- It uses MFG-Unlocker 1.8.1 by dashdogy, which is included. There is nothing to install.
+- Nothing changes on RTX 50, AMD, Intel and GTX cards, or while the switch is off.
+- The mod checks that generated frames really appear. If a mode above 2x does not work, it goes
+  back to 2x. If RTX 20 / 30 show none at all, DLSS FG is off until the next start.
+- If the game crashes at start-up or while DLSS FG switches on with the unlocker, the switch is
+  turned off by itself.
 
 Thanks to Miuzarte for the integration and the RTX 30 testing.
 

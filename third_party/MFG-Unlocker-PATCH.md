@@ -1,16 +1,16 @@
 # MFG-Unlocker integration copy
 
-DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40 use the official MFG-Unlocker v1.7.3 binary from:
+DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40 use the official MFG-Unlocker v1.8.1 binary from:
 
-https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip
+https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.1/MFGUnlocker-v1.8.1.zip
 
 The fetched file `MFGUnlocker.dll` is the unmodified official binary:
 
-- SHA-256: `ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c`
-- file version: 1.7.3.5
+- SHA-256: `9e2173a119684b0352f3390cd762905239ffcc23ad52b1011949700c5d1e8fa7`
+- file version: 1.8.1.72
 
 The release zip is pinned separately in `tools/fetch-third-party.ps1` to
-`004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222`.
+`76c935760981f9870f63d5d0295ae75d4eeb69c97ccc6bdfc32fcdfab414fd1a`.
 
 ## Why the integration copy is modified
 
@@ -21,8 +21,8 @@ device and swap-chain wrappers. It also conflicts with RTX 30's native DLSS-G pa
 proxy and MFG-Unlocker are both loaded.
 
 The native backend does not need MFG-Unlocker's overlay, menu or XeMFG frontend. The
-integration copy disables only `single_module::OverlayAllowed()` (RVA `0x101F48`, file offset
-`0x101348` in this pinned binary):
+integration copy disables only `single_module::OverlayAllowed()` (RVA `0x11EC24`, file offset
+`0x11E024` in this pinned binary):
 
 ```text
 before: 40 53 48 83 EC 20 32 DB ...   (push rbx; sub rsp,20h; ...)
@@ -33,7 +33,7 @@ after:  31 C0 C3 ...                   (xor eax,eax; ret)
 bytes, applies those three bytes to a new file `MFGUnlocker.integration.dll`, and verifies
 the result:
 
-- SHA-256: `2f87c1375727596305553451dc8822a59594e47a723a97f6d7bfd734ea903ad0`
+- SHA-256: `043c03da539ecbbf6c85935272fce50b7c1b46d0d9de51c625dd6350d5299cdc`
 
 The packaged file is named `MFGUnlocker.dll` so the application can load it. No other
 behaviour is changed. MFG-Unlocker is MIT-licensed; its licence and third-party notice are
@@ -41,5 +41,5 @@ included in `licenses`. The patch is specific to the pinned binary and fails clo
 official bytes differ.
 
 At startup `src/mfg.rs` computes the SHA-256 of the companion before `LoadLibrary` and
-accepts only `2f87c137...03ad0`. The official original (`ae31d1d4...46db7c`) is rejected
+accepts only `043c03da...99cdc`. The official original (`9e2173a1...1e8fa7`) is rejected
 even though its file version and export table are identical.

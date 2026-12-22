@@ -7,8 +7,8 @@ $ProgressPreference = "SilentlyContinue"   # Invoke-WebRequest is very slow with
 $tp = Join-Path (Split-Path $PSScriptRoot -Parent) "third_party"
 
 $streamlineZip = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip"
-$mfgUnlockerZip = "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip"
-$mfgUnlockerZipSha256 = "004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222"
+$mfgUnlockerZip = "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.1/MFGUnlocker-v1.8.1.zip"
+$mfgUnlockerZipSha256 = "76c935760981f9870f63d5d0295ae75d4eeb69c97ccc6bdfc32fcdfab414fd1a"
 $sources = [ordered]@{
     "sl.interposer.dll"                     = "zip:bin/x64/sl.interposer.dll"
     "sl.common.dll"                         = "zip:bin/x64/sl.common.dll"
@@ -63,11 +63,11 @@ try {
     }
     $mfgZipFiles = @($missing | Where-Object { $sources[$_].StartsWith("mfgzip:") })
     if ($mfgZipFiles.Count -gt 0) {
-        $zipPath = Join-Path $tmp "MFGUnlocker-v1.7.3.zip"
+        $zipPath = Join-Path $tmp "MFGUnlocker-v1.8.1.zip"
         Write-Host "Downloading $mfgUnlockerZip"
         Invoke-WebRequest -Uri $mfgUnlockerZip -OutFile $zipPath -UseBasicParsing
         $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
-        if ($zipHash -ne $mfgUnlockerZipSha256) { throw "MFGUnlocker-v1.7.3.zip does not match the pinned SHA-256 (got $zipHash)" }
+        if ($zipHash -ne $mfgUnlockerZipSha256) { throw "MFGUnlocker-v1.8.1.zip does not match the pinned SHA-256 (got $zipHash)" }
         Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
         $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
         try {

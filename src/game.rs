@@ -8,8 +8,8 @@
 //!    mode (the game's renderer prepares the same inputs for DLSS, DLAA, FSR, XeSS, TAA and
 //!    FXAA) with the frame's depth + motion vector textures, jitter and render size
 //!  * settings menu: the Anti-Aliasing list widget call -> our "Frame Generation"
-//!    (Off / DLSS FG / FSR FG) + "Frame Generation Mode" (DLSS FG multiplier) rows right above
-//!    it; the VSync list widget call -> forced Off + greyed while DLSS frame generation is on
+//!    (Off / DLSS FG / FSR FG) + "Frame Generation Mode" (DLSS FG multiplier) + "DLSS FG
+//!    Unlocker" (RTX 20 / 30 / 40) rows right above it; the VSync list widget call -> forced Off + greyed while DLSS frame generation is on
 //!
 //! Every hook calls the original first or last and returns its result; our part runs inside
 //! catch_unwind and reads game memory only through safe_read.
@@ -287,6 +287,7 @@ pub(crate) fn empty_str() -> UiStr {
 const LIST_SIZE: usize = 0x1000; // game struct is 0xc48 bytes; extra room is harmless
 static FG_LIST: OnceLock<usize> = OnceLock::new();
 static MODE_LIST: OnceLock<usize> = OnceLock::new();
+static UNLOCK_LIST: OnceLock<usize> = OnceLock::new();
 static MENU_LOGGED: AtomicU32 = AtomicU32::new(0);
 
 fn leaked_list(cell: &OnceLock<usize>) -> usize {
@@ -295,7 +296,8 @@ fn leaked_list(cell: &OnceLock<usize>) -> usize {
 
 const FG_DESC_BOTH: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x to 6x. Best quality.\nFSR FG: AMD FidelityFX Frame Generation, 2x.";
 const FG_DESC_DLSS: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x to 6x.";
-const FG_DESC_FSR: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nFSR FG: AMD FidelityFX Frame Generation, 2x (DLSS Frame Generation needs a GeForce RTX card).";
+const FG_DESC_FSR: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nFSR FG: AMD FidelityFX Frame Generation, 2x (DLSS Frame Generation needs a GeForce RTX 40 or newer).";
+const FG_DESC_FSR_LOCKED: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nFSR FG: AMD FidelityFX Frame Generation, 2x (DLSS FG on this card needs the DLSS FG Unlocker below).";
 const FG_DESC_NONE: &[u8] = b"Frame generation is not available on this graphics card / driver.";
 const FG_DESC_BOTH_2X: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x. Best quality.\nFSR FG: AMD FidelityFX Frame Generation, 2x.";
 const FG_DESC_DLSS_2X: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x.";
@@ -334,7 +336,8 @@ fn draw_list(l: usize, aa: usize, entries: &[(u32, &'static [u8])], label: &'sta
 }
 
 /// "Frame Generation" (Off / DLSS FG / FSR FG, only what this GPU can do) and, for DLSS FG,
-/// "Frame Generation Mode" (2x .. the GPU's maximum) right below it.
+/// "Frame Generation Mode" (2x .. the GPU's maximum) right below it. On RTX 20 / 30 / 40 also the
+/// "DLSS FG Unlocker (Experimental)" switch.
 fn draw_fg_rows(aa: usize) {
     let (dlss, fsr) = (fg::dlss_available(), fg::fsr_available());
     let mut entries: Vec<(u32, &'static [u8])> = vec![(0, b"Off")];
@@ -344,12 +347,14 @@ fn draw_fg_rows(aa: usize) {
     if fsr {
         entries.push((2, b"FSR FG"));
     }
+    let unlocker = crate::mfg::toggle();
     let only_2x = fg::CAP_MAX_MULT.load(Relaxed) <= 2;
     let desc = match (dlss, fsr) {
         (true, true) if only_2x => FG_DESC_BOTH_2X,
         (true, true) => FG_DESC_BOTH,
         (true, false) if only_2x => FG_DESC_DLSS_2X,
         (true, false) => FG_DESC_DLSS,
+        (false, true) if unlocker.is_some() => FG_DESC_FSR_LOCKED,
         (false, true) => FG_DESC_FSR,
         _ => FG_DESC_NONE,
     };
@@ -372,6 +377,15 @@ fn draw_fg_rows(aa: usize) {
             if v != cur {
                 log(&format!("MENU: Frame Generation Mode -> {v}x"));
                 fg::request_mult(v);
+            }
+        }
+    }
+    // RTX 20 / 30 / 40 only: load MFG-Unlocker from the next start on
+    if let Some(u) = unlocker {
+        let cur = u.on as u32;
+        if let Some(v) = draw_list(leaked_list(&UNLOCK_LIST), aa, &[(0, b"Off"), (1, b"On")], b"DLSS FG Unlocker (Experimental)", u.desc, true, cur) {
+            if v != cur {
+                crate::mfg::set_toggle(v == 1);
             }
         }
     }

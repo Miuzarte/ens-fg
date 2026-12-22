@@ -16,12 +16,12 @@ Requirements
   * Windows 10 / 11.
   * DLSS FG: an NVIDIA GeForce RTX card and a recent NVIDIA driver.
       RTX 50 series: 2x - 6x
-      RTX 40 series: 2x; 3x - 6x experimental (see "RTX 20 / 30 / 40" below)
-      RTX 20 / 30 series: 2x, experimental (see "RTX 20 / 30 / 40" below)
+      RTX 40 series: 2x; 3x - 6x with the experimental unlocker (see below)
+      RTX 20 / 30 series: 2x - 6x with the experimental unlocker (see below)
   * FSR FG: a graphics card with a Vulkan driver (it runs on the GPU like any shader).
   * DLSS Preset: an NVIDIA RTX card with DLSS or DLAA selected in the game.
 
-Tested on: GeForce RTX 5080; DLSS FG 2x on RTX 30 was first tested on an RTX 3060 Ti. RTX 20
+Tested on: GeForce RTX 5080; an earlier version of the unlocker on an RTX 3060 Ti at 2x. RTX 20
 and RTX 40 are untested. AMD and Intel graphics cards are untested; on them the mod either
 offers FSR FG or, if anything it needs does not start, turns itself off and the game runs
 normally.
@@ -100,24 +100,28 @@ HUD: the HUD stays sharp in generated frames (DLSS FG and FSR FG), with HDR on a
 HDR off. You can switch HDR in the game's settings at any time. If another mod's on-screen
 UI flickers with frame generation on, try fg_hud_tags=0 in ens-fg.ini.
 
-RTX 20 / 30 / 40: MFG-Unlocker
-------------------------------
-On these cards the mod loads MFG-Unlocker 1.7.3 (by dashdogy), which is in the mod folder. It
-gives RTX 20 / 30 cards DLSS FG at 2x and RTX 40 cards 3x - 6x. Both are experimental. There is
-nothing to set up: the menu lists what your card can use. On all other cards, and in a PC that
-also has an RTX 50, it is not loaded.
+RTX 20 / 30 / 40: DLSS FG Unlocker (experimental)
+-------------------------------------------------
+On these cards Settings > Graphics has one more row: "DLSS FG Unlocker (Experimental)". It is
+off by default. Set it to On and restart the game:
+  RTX 20 / 30: "DLSS FG" appears under Frame Generation, 2x - 6x
+  RTX 40:      3x - 6x appear under Frame Generation Mode (2x works without the unlocker)
+Higher modes cost more on older cards; start with 2x.
 
-  * The mod checks that generated frames really appear. If they do not within 10 seconds of
-    play, RTX 20 / 30 switch DLSS FG off until the next start (FSR FG stays available), and
-    RTX 40 goes back to 2x.
-  * If the game closes early while it is loaded, the next start runs without it.
-  * Problems? Set mfg_unlocker=0 in ens-fg.ini to never load it. RTX 40 then has 2x, and
-    RTX 20 / 30 have FSR FG.
+It loads MFG-Unlocker 1.8.1 (by dashdogy), which is in the mod folder. It is never loaded while
+the row is Off, on other cards, or in a PC that also has an RTX 50.
+
+  * The mod checks that generated frames really appear. If a mode above 2x shows none within 10
+    seconds of play, it goes back to 2x. If RTX 20 / 30 show none at 2x either, DLSS FG is off
+    until the next start (FSR FG stays available).
+  * If the game crashes at start-up or while DLSS FG switches on, the row is Off at the next
+    start. You can switch it on again.
+  * If you cannot reach the menu: set mfg_unlocker=0 in ens-fg.ini.
   * Do not also install MFG-Unlocker yourself (as winmm.dll, version.dll, ...), and do not
     replace the MFGUnlocker.dll in the mod folder: only the copy from this zip is accepted. It
     is the official file with its own on-screen menu switched off.
   * MFGUnlocker.dll is not digitally signed, so an antivirus program may report it. Without
-    the file the rest of the mod works as usual.
+    the file the row is gone and the rest of the mod works as usual.
 
 
 Settings file
@@ -127,7 +131,7 @@ comment above it. The menu and hotkeys write to it. Useful ones:
   enabled=0           the whole mod off (the game runs as without it)
   fsr=0               no FSR FG; the AMD DLLs are never loaded
   dlssg=0             no DLSS FG
-  mfg_unlocker=0      never load MFG-Unlocker (RTX 20 / 30 / 40)
+  mfg_unlocker=0      DLSS FG Unlocker off (RTX 20 / 30 / 40)
   dlss_preset_menu=0  no DLSS Preset row; DLSS is left untouched
   fg_hud_tags=0       no separate HUD image for frame generation
   verbose=1           detailed logs for troubleshooting
@@ -135,7 +139,8 @@ comment above it. The menu and hotkeys write to it. Useful ones:
 
 Uninstall
 ---------
-Delete the folder Mods\EnshroudedFrameGen and vulkan-1.dll next to enshrouded.exe.
+Delete the folder Mods\EnshroudedFrameGen and vulkan-1.dll next to enshrouded.exe (and the
+folder MFG-Unlocker there, if you used the unlocker).
 With Kiln: remove the mod in the Kiln launcher.
 (Without the folder the leftover vulkan-1.dll only passes everything on to Windows'
 Vulkan loader and writes nothing.)
@@ -144,9 +149,8 @@ Vulkan loader and writes nothing.)
 Troubleshooting
 ---------------
   * Logs: Mods\EnshroudedFrameGen\ens-fg.log (the mod) and sl.log (NVIDIA Streamline);
-    with Kiln, in the mod's folder in Kiln's library. On RTX 20 / 30 / 40,
-    MFG-Unlocker also writes RTXMFG-*.log and RTXMFG-Universal.status.json next to
-    enshrouded.exe; they can be deleted.
+    with Kiln, in the mod's folder in Kiln's library. The unlocker
+    writes its own log into the folder MFG-Unlocker next to enshrouded.exe.
   * If anything the mod needs is missing or fails to start, it turns itself off and the
     game runs as without it.
   * Crash guard: if two sessions in a row ended within 15 seconds of the game starting its
@@ -176,10 +180,10 @@ Troubleshooting
 Credits / licenses
 ------------------
 This mod uses NVIDIA DLSS (Super Resolution and Frame Generation), NVIDIA Streamline,
-AMD FidelityFX Frame Generation, and the optional MFG-Unlocker v1.7.3. The NVIDIA and
+AMD FidelityFX Frame Generation, and the optional MFG-Unlocker v1.8.1. The NVIDIA and
 AMD files in Mods\EnshroudedFrameGen are unmodified, signed releases (Streamline SDK
 2.14.16, DLSS SDK 310.9.16, FidelityFX SDK 2.4.0). MFGUnlocker.dll is a derivative of
-the official v1.7.3 release with its optional overlay disabled by one three-byte patch.
+the official v1.8.1 release with its optional overlay disabled by one three-byte patch.
 It is not Authenticode-signed; the official release zip/DLL and the integration copy are
 pinned by SHA-256 in the build and checked again at startup before the DLL is loaded. Its
 MIT licence and third-party notice are included. See Mods\EnshroudedFrameGen\licenses.

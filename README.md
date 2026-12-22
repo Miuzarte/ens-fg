@@ -31,13 +31,16 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 
 | Feature | Needs |
 |---|---|
-| DLSS FG 2x | GeForce RTX 40 series or newer; RTX 20 / 30 series (experimental, through MFG-Unlocker) |
-| DLSS FG 3x–6x | GeForce RTX 50 series; RTX 40 series (experimental, through MFG-Unlocker) |
+| DLSS FG 2x | GeForce RTX 40 series or newer; RTX 20 / 30 series with the experimental unlocker |
+| DLSS FG 3x–6x | GeForce RTX 50 series; RTX 20 / 30 / 40 series with the experimental unlocker |
 | FSR FG 2x | a graphics card with a Vulkan driver (AMD / Intel untested) |
 | DLSS Preset | any GeForce RTX card with DLSS or DLAA selected in the game |
 
-Developed and tested on a GeForce RTX 5080. The MFG-Unlocker integration was first tested on an
-RTX 3060 Ti at 2x; RTX 20 and RTX 40 are untested. Supports Enshrouded Steam builds 27234833 and
+The unlocker is the switch *DLSS FG Unlocker (Experimental)* in the graphics menu. It is only shown
+on RTX 20 / 30 / 40, is off by default and needs a restart.
+
+Developed and tested on a GeForce RTX 5080. An earlier version of the unlocker integration was tested
+on an RTX 3060 Ti at 2x; RTX 20, RTX 40 and higher modes are untested. Supports Enshrouded Steam builds 27234833 and
 25988036. If something the mod needs fails to start, it turns itself off and the game runs as
 without it. On other game builds, any hook whose code signature is no longer found disables
 only its own feature.
@@ -51,7 +54,7 @@ point, so DLSS Frame Generation can hook the swap chain. Streamline's own Vulkan
 recognised by their return address and go straight to the real loader. The FidelityFX DLLs
 import the proxy's forwarded exports, which also lead to the real loader.
 
-On RTX 20 / 30 / 40 the proxy also loads `MFGUnlocker.dll` between the interposer and `slInit`,
+With the unlocker switched on (RTX 20 / 30 / 40 only) the proxy also loads `MFGUnlocker.dll` between the interposer and `slInit`,
 so its Streamline and NGX hooks are in place from the start. `src/gpu.rs` asks NVAPI for the card
 generation first; with an RTX 50 (or newer) in the PC, or without an RTX 20 / 30 / 40, the DLL is
 never loaded. Details: [docs/MFG-UNLOCKER.md](docs/MFG-UNLOCKER.md).
@@ -126,8 +129,8 @@ The release zip contains NVIDIA/AMD redistributables checked against
   `NvLowLatencyVk`)
 - NVIDIA DLSS SDK 310.9.16 (`nvngx_dlss`, `nvngx_dlssg`)
 - AMD FidelityFX SDK 2.4.0 (`amd_fidelityfx_loader_vk`, `amd_fidelityfx_framegeneration_vk`)
-- MFG-Unlocker v1.7.3: official DLL SHA-256 `ae31d1d4...46db7c`; packaged integration
-  derivative `MFGUnlocker.dll` SHA-256 `2f87c137...03ad0`. The derivative only makes
+- MFG-Unlocker v1.8.1: official DLL SHA-256 `9e2173a1...1e8fa7`; packaged integration
+  derivative `MFGUnlocker.dll` SHA-256 `043c03da...99cdc`. The derivative only makes
   `OverlayAllowed()` return false; see [the patch note](third_party/MFG-Unlocker-PATCH.md).
 
 The NVIDIA and AMD files are Authenticode-signed. MFG-Unlocker and its integration copy are

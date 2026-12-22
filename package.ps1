@@ -33,7 +33,7 @@ try {
             # The official DLL is the verified download source. Package the reproducible
             # no-overlay integration copy prepared by tools\fetch-third-party.ps1 instead.
             $src = Join-Path $tp "MFGUnlocker.integration.dll"
-            $want = "2f87c1375727596305553451dc8822a59594e47a723a97f6d7bfd734ea903ad0"
+            $want = "043c03da539ecbbf6c85935272fce50b7c1b46d0d9de51c625dd6350d5299cdc"
         }
         if (-not (Test-Path $src)) { throw "missing third_party\$file" }
         $got = (Get-FileHash -Algorithm SHA256 $src).Hash.ToLowerInvariant()
