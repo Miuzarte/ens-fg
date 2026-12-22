@@ -43,6 +43,7 @@ mod dlss;
 mod exports;
 mod fg;
 mod game;
+mod gpu;
 mod layout;
 mod mfg;
 mod patch;
@@ -270,7 +271,7 @@ struct Cfg {
 const INI_KEYS: [(&str, &str, &str); 17] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
-    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX 40 and newer, or RTX 30 with MFG-Unlocker), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
+    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
     ("fg_mode", "2", "# DLSS frame generation multiplier: 2..6 = 2x..6x (set by the graphics menu)"),
     ("fsr", "1", "# fsr=0 never offers FSR frame generation (no extra GPU queues, AMD FidelityFX DLLs not loaded)"),
     ("fg_hotkey", "79", "# frame generation on/off key, hex virtual-key code (79 = F10)"),
@@ -279,7 +280,7 @@ const INI_KEYS: [(&str, &str, &str); 17] = [
     ("dlss_preset", "0", "# DLSS preset: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
     ("dlss_preset_menu", "1", "# dlss_preset_menu=0 hides the DLSS Preset row and leaves DLSS completely untouched"),
     ("dlssg", "1", "# dlssg=0 does not load DLSS Frame Generation at all"),
-    ("mfg_unlocker", "1", "# mfg_unlocker=1 loads MFGUnlocker.dll from this folder before slInit (RTX 30 experimental DLSS FG, fixed 2x); missing DLL leaves the stock path unchanged"),
+    ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (DLSS FG on RTX 20 / 30, 3x - 6x on RTX 40; not loaded on other cards)"),
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
     ("fg_tag_copy", "0", "# advanced: fg_tag_copy=1 lets Streamline copy depth/motion vectors right away"),
@@ -476,9 +477,8 @@ fn init_streamline(fg: &Path, cfg: &Cfg) -> Result<State, String> {
     if sl_init == 0 || sl_gipa == 0 {
         return Err("sl.interposer exports missing".into());
     }
-    // MFG-Unlocker's native RTX 30 path hooks slInit, the interposer's Vulkan device
-    // creation and the DLSS-G wrapper below Streamline. Load it while the interposer is
-    // present and before slInit so those hooks cover this host's complete startup.
+    // MFG-Unlocker (RTX 20 / 30 / 40 only) hooks slInit and what follows: it has to be loaded
+    // while the interposer is present and before slInit.
     mfg::prepare(fg, cfg.dlssg && cfg.mfg_unlocker);
     let fgw = wide(fg);
     let paths = [fgw.as_ptr()];
@@ -541,7 +541,7 @@ fn state() -> &'static State {
             if sys().is_none() {
                 return State { sl_gipa: 0, sl_gdpa: 0 };
             }
-            let cfg = read_cfg(fg);
+            let mut cfg = read_cfg(fg);
             if !cfg.enabled {
                 log("enabled=0 -> pass-through");
                 return State { sl_gipa: 0, sl_gdpa: 0 };
@@ -577,9 +577,21 @@ fn state() -> &'static State {
                     return State { sl_gipa: 0, sl_gdpa: 0 };
                 }
             }
+            // the last session ended early with MFG-Unlocker loaded: this one runs without it, so
+            // Streamline (and FSR FG / RTX 40's own 2x) is not given up because of it
+            if unclean == 1 && cfg.mfg_unlocker && guard_had_mfg(&sentinel) {
+                log("CRASH GUARD: MFG-Unlocker was loaded in that session -> not loaded this time");
+                cfg.mfg_unlocker = false;
+            }
+            let with_mfg = mfg::will_load(fg, cfg.dlssg && cfg.mfg_unlocker);
+            let guard = format!("Streamline active; removed 15 s after the game created its Vulkan device\r\nunclean={unclean}\r\nmfg={}\r\n", with_mfg as u32);
+            if with_mfg {
+                // before its code runs: a crash while it loads must count as well
+                let _ = std::fs::write(&sentinel, &guard);
+            }
             match init_streamline(fg, &cfg) {
                 Ok(st) => {
-                    let _ = std::fs::write(&sentinel, format!("Streamline active; removed 15 s after the game created its Vulkan device\r\nunclean={unclean}\r\n"));
+                    let _ = std::fs::write(&sentinel, &guard);
                     let _ = SENTINEL.set(sentinel.clone());
                     log("Streamline active: the game now resolves Vulkan through sl.interposer");
                     // menu rows, frame inputs and DLSS preset hooks (each feature checks its own switch)
@@ -587,6 +599,9 @@ fn state() -> &'static State {
                     st
                 }
                 Err(e) => {
+                    if with_mfg {
+                        let _ = std::fs::remove_file(&sentinel);
+                    }
                     log(&format!("Streamline NOT active ({e}) -> pass-through to system Vulkan"));
                     State { sl_gipa: 0, sl_gdpa: 0 }
                 }
@@ -659,19 +674,6 @@ std::arch::global_asm!(
     gi = sym gipa_impl,
     gd = sym gdpa_impl,
 );
-// Device resolver returned only to the game. It keeps the host's device wrappers on a private
-// entry point rather than the public loader export.
-std::arch::global_asm!(
-    ".globl ens_fg_device_proc_thunk",
-    "ens_fg_device_proc_thunk:",
-    "mov r8, [rsp]",
-    "jmp {gd}",
-    gd = sym gdpa_impl,
-);
-
-extern "system" {
-    fn ens_fg_device_proc_thunk();
-}
 
 /// Two copies of this DLL in one process (Kiln's library copy and the one in the game folder, or
 /// a package Kiln split): the one a by-name lookup of "vulkan-1.dll" finds is the one the game
@@ -804,7 +806,10 @@ pub(crate) unsafe fn game_gipa(instance: usize, name: *const c_char) -> Pfn {
 }
 
 fn own_gdpa() -> Pfn {
-    ens_fg_device_proc_thunk as *const () as usize
+    extern "system" {
+        fn vkGetDeviceProcAddr(device: usize, name: *const c_char) -> Pfn;
+    }
+    vkGetDeviceProcAddr as *const () as usize
 }
 
 // ------------------------------------------------------------------ vkCreateDevice fix
@@ -824,6 +829,10 @@ fn guard_count(sentinel: &Path) -> u32 {
         .ok()
         .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("unclean=").and_then(|v| v.trim().parse().ok())))
         .unwrap_or(0)
+}
+
+fn guard_had_mfg(sentinel: &Path) -> bool {
+    std::fs::read_to_string(sentinel).is_ok_and(|t| t.lines().any(|l| l.trim() == "mfg=1"))
 }
 
 /// Crash-guard sentinel; cleared 15 s after the game's vkCreateDevice succeeded.
@@ -1101,7 +1110,7 @@ pub extern "C" fn ens_fg_selftest() -> i32 {
         stabilize_extension_names(ci2.as_ptr() as usize);
         let untouched = arr2[1] == 0x10;
         log(&format!("SELFTEST createDevice names: moved={moved} names_ok={ok_names} bad_ptr_untouched={untouched}"));
-        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest();
+        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest() && gpu::selftest() && mfg::selftest();
         // last: switches this process's export table for good
         let co_ok = coexist::selftest();
         if p != 0 && rc == 0 && moved && ok_names && untouched && fg_ok && co_ok { 0 } else { 1 }

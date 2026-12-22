@@ -1,22 +1,21 @@
-//! Optional MFG-Unlocker companion for native DLSS Frame Generation on RTX 30.
+//! Optional MFG-Unlocker companion: DLSS Frame Generation on RTX 20 / 30, 3x - 6x on RTX 40.
 //!
-//! MFG-Unlocker's native path is an in-process set of Streamline and NGX hooks, not a
-//! standalone NGX provider. It must be loaded after `sl.interposer.dll` and before `slInit`
-//! so its `slInit` and `vkCreateDevice` hooks cover the host's full startup. The host stays
-//! the only Vulkan Loader proxy and keeps calling Streamline normally.
+//! MFG-Unlocker is an in-process set of Streamline and NGX hooks. It must be loaded after
+//! `sl.interposer.dll` and before `slInit` so its hooks cover the whole start-up. This mod stays
+//! the only Vulkan proxy and keeps calling Streamline normally.
 //!
-//! The companion is accepted only at the exact overlay-free integration copy pinned for this
-//! build (version and SHA-256). Its exported status query can prove that the module owns the
-//! backend; it cannot prove that DLSSG was created or that extra frames were presented.
-//! Those facts come from
-//! Streamline: `slIsFeatureSupported`/`slDLSSGGetState` for readiness and repeated
-//! `frames_presented` reports during fixed 2x operation for the runtime probe.
+//! It is loaded only when gpu.rs finds an RTX 20 / 30 / 40 and no RTX 50 or newer. On every other
+//! PC the DLL is never mapped, and `route()` is false, so nothing in this mod behaves differently.
+//!
+//! Only the exact overlay-free copy pinned for this build is accepted (version and SHA-256). Its
+//! status query proves that the module owns the backend, not that frames are generated: that
+//! comes from Streamline's presented-frame count while DLSS FG is on (the runtime check below).
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use crate::gpu::Family;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
-/// A first integration keeps the MFG-Unlocker route at its fixed 2x setting. The higher
-/// multipliers need their own validation of ring capacity, pacing and frame quality.
-pub const MAX_MULTIPLIER: u32 = 2;
+/// Highest multiplier offered on RTX 20 / 30 (the unlocker allows more; only 2x was tested).
+const TRANSLATED_MAX: u32 = 2;
 /// `MFGUnlocker.integration.dll` produced by `tools/prepare-mfg-unlocker.ps1`. The official
 /// v1.7.3 DLL has the same file version and export, but its overlay bypasses this proxy's
 /// Vulkan device/present wrappers, so checking the version alone would accept a broken mix.
@@ -28,16 +27,22 @@ const STATE_REJECTED: u32 = 2;
 const STATE_ACTIVE: u32 = 3;
 const STATE_FAILED: u32 = 4;
 const PROBE_TIMEOUT_MS: u64 = 10_000;
+/// Good samples needed (one per game frame).
+const PROBE_GOOD: u32 = 10;
 
 static STATE: AtomicU32 = AtomicU32::new(STATE_DISABLED);
-static MODULE: AtomicUsize = AtomicUsize::new(0);
 static RUNTIME_BLOCKED: AtomicBool = AtomicBool::new(false);
-static VERIFIED: AtomicBool = AtomicBool::new(false);
+/// Highest multiplier the runtime check has seen working (0 = none yet).
+static VERIFIED: AtomicU32 = AtomicU32::new(0);
+/// RTX 40: multiplier cap after a failed check above 2x (0 = none).
+static LOWERED_MAX: AtomicU32 = AtomicU32::new(0);
 /// Start of the current verification window, or 0 when no window is open.
 static PROBE_START_MS: AtomicU64 = AtomicU64::new(0);
 static PROBE_EXPECTED: AtomicU32 = AtomicU32::new(0);
 static PROBE_LAST_PRESENTED: AtomicU32 = AtomicU32::new(0);
 static PROBE_GOOD_SAMPLES: AtomicU32 = AtomicU32::new(0);
+/// The first count of a window covers all the time since the last query: not used.
+static PROBE_FIRST: AtomicBool = AtomicBool::new(true);
 /// Time the game actually owned the foreground while the probe was open. Streamline pauses
 /// DLSS-G when its window is not focused, so wall-clock time spent in another application
 /// is not evidence of a failed generator.
@@ -119,39 +124,72 @@ fn fail(message: &str) {
     log(&format!("MFG: {message}"));
 }
 
-/// Human-readable state for logs and the graphics menu description.
 pub fn status() -> &'static str {
     match STATE.load(Acquire) {
-        STATE_DISABLED => "off by configuration",
+        STATE_DISABLED => "not used",
         STATE_ABSENT => "MFGUnlocker.dll not present",
         STATE_REJECTED => "companion rejected",
-        STATE_ACTIVE if VERIFIED.load(Acquire) => "loaded; extra presented frames observed",
-        STATE_ACTIVE => "loaded; waiting for runtime verification",
-        STATE_FAILED if RUNTIME_BLOCKED.load(Acquire) => {
-            "disabled after runtime verification failed"
-        }
-        STATE_FAILED => "failed to initialise",
-        _ => "unknown",
+        STATE_ACTIVE if RUNTIME_BLOCKED.load(Acquire) => "DLSS FG off for this session: no generated frames seen",
+        STATE_ACTIVE if VERIFIED.load(Acquire) > 0 => "loaded; generated frames seen",
+        STATE_ACTIVE => "loaded",
+        _ => "failed to initialise",
     }
 }
 
-/// Loaded and confirmed as the owner of MFG-Unlocker's backend.
+/// The companion is loaded and owns its backend.
 pub fn active() -> bool {
     STATE.load(Acquire) == STATE_ACTIVE
 }
 
-/// The companion failed after Streamline had accepted a DLSSG request. Keep DLSS FG off
-/// for this session instead of retrying an unverified generator on every menu frame.
+/// The companion serves the card the game runs on (this card's generation), otherwise None.
+fn route() -> Option<Family> {
+    if !active() {
+        return None;
+    }
+    Some(crate::gpu::game_family()).filter(|f| matches!(f, Family::Turing | Family::Ampere | Family::Ada))
+}
+
+/// Highest multiplier to offer, from the one Streamline reports.
+pub fn limit(reported: u32) -> u32 {
+    limit_for(route(), reported, LOWERED_MAX.load(Relaxed))
+}
+fn limit_for(route: Option<Family>, reported: u32, lowered: u32) -> u32 {
+    match route {
+        Some(Family::Turing | Family::Ampere) => reported.min(TRANSLATED_MAX),
+        Some(Family::Ada) if lowered != 0 => reported.min(lowered),
+        _ => reported,
+    }
+}
+/// RTX 40: the companion raises the maximum while NGX starts, which may be after the first query.
+pub fn may_raise_limit() -> bool {
+    route() == Some(Family::Ada) && LOWERED_MAX.load(Relaxed) == 0
+}
+
+/// RTX 20 / 30: no generated frames were seen; DLSS FG stays off for this session.
 pub fn runtime_blocked() -> bool {
     RUNTIME_BLOCKED.load(Acquire)
 }
 
-pub fn runtime_verified() -> bool {
-    VERIFIED.load(Acquire)
+/// Will `prepare` load the DLL? (asked first, so the crash guard covers the load itself)
+pub fn will_load(fg: &Path, enabled: bool) -> bool {
+    enabled && fg.join("MFGUnlocker.dll").is_file() && crate::gpu::unlocker_wanted()
 }
 
-pub fn module() -> usize {
-    MODULE.load(Acquire)
+/// MFG-Unlocker installed on its own (as winmm.dll, version.dll, ...) already runs in this process:
+/// it holds this per-process mutex. A second copy would only be suppressed.
+fn other_copy_running() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> usize;
+        fn CloseHandle(h: usize) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name = format!("Local\\RTX40MFG-SingleModule-{}", std::process::id());
+    // SAFETY: NUL-terminated name; the handle is closed right away.
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, wide(Path::new(&name)).as_ptr());
+        h != 0 && CloseHandle(h) != 0
+    }
 }
 
 /// Load MFGUnlocker.dll from the mod folder. Called between loading `sl.interposer.dll`
@@ -159,7 +197,12 @@ pub fn module() -> usize {
 pub fn prepare(fg: &Path, enabled: bool) -> bool {
     if !enabled {
         STATE.store(STATE_DISABLED, Release);
-        log("MFG: companion disabled by configuration or dlssg=0");
+        log("MFG: companion not used (mfg_unlocker=0, dlssg=0 or the crash guard)");
+        return false;
+    }
+    if !crate::gpu::unlocker_wanted() {
+        STATE.store(STATE_DISABLED, Release);
+        log("MFG: companion not loaded: only for GeForce RTX 20 / 30 / 40 without an RTX 50 or newer in the PC");
         return false;
     }
     let path = fg.join("MFGUnlocker.dll");
@@ -169,6 +212,11 @@ pub fn prepare(fg: &Path, enabled: bool) -> bool {
             "MFG: {} not present -> stock Streamline / DLSS support only",
             path.display()
         ));
+        return false;
+    }
+    if other_copy_running() {
+        STATE.store(STATE_REJECTED, Release);
+        log("MFG: MFG-Unlocker is already installed on its own (winmm.dll, version.dll, ...) and runs in this game -> our copy is not loaded; remove that file, its overlay can keep frame generation from starting");
         return false;
     }
     let version = dlss::file_version(&path);
@@ -206,7 +254,6 @@ pub fn prepare(fg: &Path, enabled: bool) -> bool {
         ));
         return false;
     }
-    MODULE.store(module as usize, Release);
     let query = proc(module, "MfgUnlockSingleModuleQuery");
     if query == 0 {
         fail("loaded DLL does not export MfgUnlockSingleModuleQuery; backend ownership is not proven");
@@ -235,7 +282,7 @@ pub fn prepare(fg: &Path, enabled: bool) -> bool {
         return false;
     }
     STATE.store(STATE_ACTIVE, Release);
-    log("MFG: companion accepted before slInit; RTX 30 native DLSS FG is experimental and limited to fixed 2x");
+    log("MFG: companion accepted before slInit");
     true
 }
 
@@ -246,103 +293,123 @@ pub fn streamline_failed() {
     }
 }
 
-/// Streamline accepted our fixed 2x DLSSG options. Start waiting for evidence that the
-/// presentation path actually reports at least two frames for each game frame.
+/// Is the runtime check open? (DLSS FG was switched on at a multiplier not seen working yet)
+pub fn checking() -> bool {
+    active() && PROBE_START_MS.load(Acquire) != 0
+}
+
+/// Streamline accepted DLSS FG options with this many generated frames: watch the presented-frame
+/// count, unless this multiplier (or a higher one) was already seen working.
 pub fn options_accepted(generated_frames: u32) {
-    if !active() || runtime_verified() {
-        return;
-    }
     let expected = generated_frames.saturating_add(1).max(2);
-    PROBE_EXPECTED.store(expected, Relaxed);
-    if PROBE_START_MS
-        .compare_exchange(0, now_ms().max(1), AcqRel, Acquire)
-        .is_ok()
-    {
-        PROBE_LAST_PRESENTED.store(0, Relaxed);
-        PROBE_GOOD_SAMPLES.store(0, Relaxed);
-        PROBE_FOCUSED_MS.store(0, Relaxed);
-        PROBE_LAST_FOCUSED_TICK_MS.store(0, Relaxed);
-        log(&format!(
-            "MFG: Streamline accepted DLSSG options ({}x); waiting for repeated reports of {}+ presented frames per game frame for up to {} ms of in-focus game time",
-            expected,
-            expected,
-            PROBE_TIMEOUT_MS
-        ));
-    }
-}
-
-/// DLSSG was switched off before the probe completed. The next user request gets a fresh
-/// window instead of inheriting time spent off.
-pub fn options_off() {
-    if active() && !runtime_verified() && PROBE_START_MS.swap(0, AcqRel) != 0 {
-        PROBE_LAST_FOCUSED_TICK_MS.store(0, Relaxed);
-        log("MFG: runtime verification window reset because frame generation went off");
-    }
-}
-
-/// Advance the probe's in-focus clock. Called once per game present. When the game loses
-/// focus, Streamline reports `DLSS-G disabled: window not focused`; freeze the clock and
-/// discard that interval instead of turning a user's Alt-Tab into a failed generator.
-pub fn probe_tick(focused: bool) {
-    if !active() || runtime_verified() || PROBE_START_MS.load(Acquire) == 0 {
-        PROBE_LAST_FOCUSED_TICK_MS.store(0, Relaxed);
+    if route().is_none() || expected <= VERIFIED.load(Acquire) || (checking() && PROBE_EXPECTED.load(Relaxed) == expected) {
         return;
+    }
+    PROBE_EXPECTED.store(expected, Relaxed);
+    PROBE_LAST_PRESENTED.store(0, Relaxed);
+    PROBE_GOOD_SAMPLES.store(0, Relaxed);
+    PROBE_FIRST.store(true, Relaxed);
+    PROBE_FOCUSED_MS.store(0, Relaxed);
+    PROBE_LAST_FOCUSED_TICK_MS.store(0, Relaxed);
+    PROBE_START_MS.store(now_ms().max(1), Release);
+    log(&format!("MFG: DLSS FG {expected}x switched on; checking that {expected} frames are shown per game frame (up to {} s with the game in front)", PROBE_TIMEOUT_MS / 1000));
+}
+
+/// DLSS FG went off before the check finished: the next switch-on starts a new one.
+pub fn options_off() {
+    PROBE_START_MS.store(0, Release);
+}
+
+/// One game frame while checking. `presented` = Streamline's count since the last query (the
+/// caller queries it once per frame; the count resets on every query). Time without focus does
+/// not count: Streamline pauses DLSS-G then. Returns what the caller has to do.
+pub fn check(focused: bool, presented: Option<u32>) -> Check {
+    if !checking() {
+        return Check::Wait;
     }
     if !focused {
         PROBE_LAST_FOCUSED_TICK_MS.store(0, Relaxed);
-        return;
+        PROBE_FIRST.store(true, Relaxed);
+        return Check::Wait;
     }
-    let now = now_ms();
+    let now = now_ms().max(1);
     let last = PROBE_LAST_FOCUSED_TICK_MS.swap(now, AcqRel);
     if last != 0 {
-        PROBE_FOCUSED_MS.fetch_add(now.saturating_sub(last), Relaxed);
+        // a loading hitch is one long frame, not seconds of failed frame generation
+        PROBE_FOCUSED_MS.fetch_add(now.saturating_sub(last).min(250), Relaxed);
     }
-}
-
-/// Record one `frames_presented` sample. `expected` is generated frames + the real frame.
-/// A positive but smaller value is not proof of generated frames; retain it for timeout
-/// diagnostics and keep waiting. Two good samples avoid treating one accumulated startup
-/// report as steady extra output.
-pub fn observe_presented(reported: u32, expected: u32) {
-    if !active()
-        || runtime_verified()
-        || PROBE_START_MS.load(Acquire) == 0
-        || PROBE_LAST_FOCUSED_TICK_MS.load(Acquire) == 0
-    {
-        return;
-    }
-    PROBE_LAST_PRESENTED.store(reported, Relaxed);
-    if reported < expected.max(2) {
-        return;
-    }
-    let good = PROBE_GOOD_SAMPLES.fetch_add(1, AcqRel).saturating_add(1);
-    if good >= 2 && !VERIFIED.swap(true, AcqRel) {
-        log(&format!(
-            "MFG: runtime evidence observed: Streamline reported {reported} presented frames for one game frame on two samples; fixed 2x is active"
-        ));
-    }
-}
-
-pub fn probe_expired() -> bool {
-    if !active() || runtime_verified() {
-        return false;
-    }
-    PROBE_START_MS.load(Acquire) != 0 && PROBE_FOCUSED_MS.load(Acquire) >= PROBE_TIMEOUT_MS
-}
-
-/// The companion loaded and accepted options, but the presentation evidence never met
-/// the fixed 2x threshold. Fail closed for this process.
-pub fn fail_runtime() {
-    let last = PROBE_LAST_PRESENTED.load(Relaxed);
     let expected = PROBE_EXPECTED.load(Relaxed);
-    let good = PROBE_GOOD_SAMPLES.load(Relaxed);
-    let focused_ms = PROBE_FOCUSED_MS.load(Relaxed);
-    STATE.store(STATE_FAILED, Release);
-    RUNTIME_BLOCKED.store(true, Release);
+    let shown = presented.unwrap_or(0);
+    if !PROBE_FIRST.swap(false, Relaxed) {
+        PROBE_LAST_PRESENTED.store(shown, Relaxed);
+        if shown >= expected && PROBE_GOOD_SAMPLES.fetch_add(1, AcqRel) + 1 >= PROBE_GOOD {
+            VERIFIED.fetch_max(expected, AcqRel);
+            PROBE_START_MS.store(0, Release);
+            log(&format!("MFG: {expected}x works: Streamline shows {shown} frames per game frame"));
+            return Check::Wait;
+        }
+    }
+    if PROBE_FOCUSED_MS.load(Acquire) < PROBE_TIMEOUT_MS {
+        return Check::Wait;
+    }
     PROBE_START_MS.store(0, Release);
+    let what = on_timeout(route(), expected);
     log(&format!(
-        "MFG: runtime verification failed after {focused_ms} ms of focused game time: last frames_presented={last}, expected at least {expected}, good samples={good}; DLSS FG disabled for this session"
+        "MFG: {expected}x did not work: {} good frames in {} s, last count {} -> {}",
+        PROBE_GOOD_SAMPLES.load(Relaxed),
+        PROBE_TIMEOUT_MS / 1000,
+        PROBE_LAST_PRESENTED.load(Relaxed),
+        match what {
+            Check::Lower(m) => format!("limited to {m}x for this session"),
+            Check::Off => "DLSS FG off for this session".into(),
+            Check::Wait => "left on (2x on RTX 40 is NVIDIA's own)".into(),
+        }
     ));
+    match what {
+        Check::Lower(m) => LOWERED_MAX.store(m, SeqCst),
+        Check::Off => RUNTIME_BLOCKED.store(true, SeqCst),
+        Check::Wait => {
+            VERIFIED.fetch_max(expected, AcqRel);
+        }
+    }
+    what
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Check {
+    /// nothing to do
+    Wait,
+    /// this multiplier generates nothing: offer at most this one
+    Lower(u32),
+    /// nothing is generated at all: DLSS FG off
+    Off,
+}
+
+fn on_timeout(route: Option<Family>, expected: u32) -> Check {
+    match route {
+        Some(Family::Ada) if expected > 2 => Check::Lower(2),
+        // RTX 40 does 2x without the companion as well: never take it away
+        Some(Family::Ada) | None => Check::Wait,
+        Some(_) => Check::Off,
+    }
+}
+
+pub fn selftest() -> bool {
+    use Family::*;
+    // the only cards the companion may change anything for
+    let limits = limit_for(None, 6, 0) == 6
+        && limit_for(None, 6, 2) == 6
+        && limit_for(Some(Turing), 6, 0) == 2
+        && limit_for(Some(Ampere), 6, 0) == 2
+        && limit_for(Some(Ada), 6, 0) == 6
+        && limit_for(Some(Ada), 2, 0) == 2
+        && limit_for(Some(Ada), 6, 2) == 2;
+    let timeouts = on_timeout(Some(Ada), 4) == Check::Lower(2) && on_timeout(Some(Ada), 2) == Check::Wait && on_timeout(Some(Ampere), 2) == Check::Off && on_timeout(Some(Turing), 2) == Check::Off && on_timeout(None, 6) == Check::Wait;
+    let version = supported_version(Some((1, 7, 3, 5))) && !supported_version(Some((1, 8, 1, 0))) && !supported_version(None);
+    // never mapped where gpu.rs says no
+    let gate = crate::gpu::unlocker_wanted() || !active();
+    log(&format!("SELFTEST mfg: limits={limits} timeouts={timeouts} version={version} gate={gate}; companion: {}", status()));
+    limits && timeouts && version && gate
 }
 
 #[cfg(test)]

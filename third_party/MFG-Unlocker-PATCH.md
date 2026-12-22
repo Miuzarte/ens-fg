@@ -1,6 +1,6 @@
 # MFG-Unlocker integration copy
 
-The RTX 30 path uses the official MFG-Unlocker v1.7.3 binary from:
+DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40 use the official MFG-Unlocker v1.7.3 binary from:
 
 https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip
 

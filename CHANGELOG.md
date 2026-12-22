@@ -4,37 +4,20 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
-## [1.2.3] - 2026-12-21
+## [1.2.3] - 2026-12-22
 
 ### Added
-- An optional MFG-Unlocker v1.7.3 companion for native DLSS Frame Generation on RTX 30.
-  The Vulkan proxy loads the companion from its mod folder after `sl.interposer.dll` and
-  before `slInit`; the game still loads only the one `vulkan-1.dll` proxy and no
-  OptiScaler is used. The RTX 30 route is fixed at 2x. Validated in Enshrouded on an
-  RTX 3060 Ti with driver 32.0.16.2147: the signed 310.9.16 DLSS-G provider was accepted,
-  SM86 programs were published, and MFG evaluations produced two presented frames per
-  game frame.
-- `mfg_unlocker=1` in `ens-fg.ini` enables the companion. A missing DLL, another
-  MFG-Unlocker version, a duplicate copy or a failed backend-ownership query leaves the
-  stock path running and writes the reason to `ens-fg.log`. Before loading, the runtime
-  pins the exact overlay-free integration copy by SHA-256 and rejects the unmodified
-  official v1.7.3 DLL, whose overlay would bypass this proxy's Vulkan wrappers.
-- The log distinguishes companion load, Streamline capability reporting and runtime
-  evidence. Runtime success is recorded only after two `frames_presented` samples report
-  at least the real plus one generated frame. Streamline pauses DLSS-G while the game
-  window is unfocused, so only foreground time counts towards the 10-second limit.
-- DLSS Preset Auto remains K on RTX 20/30 when the companion reports DLSS-G support.
-  MFG-Unlocker's own SR override stays at game/driver and the DLSS SR Create receives
-  hint K. 3x-6x on the RTX 30 path are not exposed.
+- DLSS Frame Generation on GeForce RTX 20 and RTX 30 cards, at 2x (experimental).
+- 3x - 6x DLSS Frame Generation on GeForce RTX 40 cards (experimental).
+- Both use the bundled MFG-Unlocker 1.7.3 by dashdogy. The mod loads it by itself, there is
+  nothing to install. The menu shows the options your card can use, as before.
+- Nothing changes on RTX 50, AMD, Intel and GTX cards: MFG-Unlocker is not loaded there.
+- The mod checks that generated frames really appear. If they do not, RTX 20 / 30 switch DLSS FG
+  off until the next start (FSR FG stays available), and RTX 40 goes back to 2x.
+- If the game closes early while MFG-Unlocker is loaded, the next start runs without it.
+- `mfg_unlocker=0` in `ens-fg.ini` never loads it.
 
-### Packaging
-- Download the official MFG-Unlocker v1.7.3 release, verify the release zip and DLL
-  SHA-256, and prepare the integration copy with only its optional graphics overlay
-  disabled. The overlay assumes a game executable or static Streamline host and otherwise
-  bypasses this proxy's Vulkan wrappers. The three-byte patch, source hash and output
-  hash are pinned in `third_party/MFG-Unlocker-PATCH.md`; the official download is left
-  unchanged.
-- Ship MFG-Unlocker's MIT licence and third-party notice with the other runtime files.
+Thanks to Miuzarte for the integration and the RTX 30 testing.
 
 ## [1.2.2] - 2026-12-17
 
