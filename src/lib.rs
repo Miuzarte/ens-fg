@@ -45,6 +45,7 @@ mod fg;
 mod game;
 mod gpu;
 mod layout;
+mod metering;
 mod mfg;
 mod patch;
 
@@ -1114,7 +1115,7 @@ pub extern "C" fn ens_fg_selftest() -> i32 {
         stabilize_extension_names(ci2.as_ptr() as usize);
         let untouched = arr2[1] == 0x10;
         log(&format!("SELFTEST createDevice names: moved={moved} names_ok={ok_names} bad_ptr_untouched={untouched}"));
-        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest() && gpu::selftest() && mfg::selftest();
+        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest() && gpu::selftest() && metering::selftest() && mfg::selftest();
         // last: switches this process's export table for good
         let co_ok = coexist::selftest();
         if p != 0 && rc == 0 && moved && ok_names && untouched && fg_ok && co_ok { 0 } else { 1 }

@@ -98,4 +98,14 @@ On an RTX 5080: the self-test confirms that the DLL is not loaded. The packaged 
 loaded in a small test program after `sl.interposer.dll`: it starts, owns its backend and hooks no
 Vulkan function.
 
-Not tested: 1.8.1 and the menu switch on RTX 20 / 30 / 40, 3x and higher on these cards, any RTX 20 card.
+1.8.1 with the menu switch on the RTX 3060 Ti (PR #2): start-up, 2x, turning the switch and DLSS FG on and
+off in the game, and losing and regaining focus work. 3x fell back to 2x: MFG-Unlocker logged
+`reused one output for generated frames 1..2` and refused the batch, with `Rtx30FlipMetering` 0 or 1.
+
+Cause, from sl.dlss_g 2.14.16: it uses present metering once the driver lists `VK_NV_present_metering` and
+answers 30 presents with "good", and then allocates two output images for a whole interval instead of one per
+frame. MFG-Unlocker accepts a repeated image only with proof from the DirectX 12 presenter, and its
+`Rtx30FlipMetering` setting covers NVAPI only. With the companion loaded, this mod therefore leaves that
+extension out of the list Streamline gets on RTX 20 / 30 (`src/metering.rs`). Other cards are not touched.
+
+Not tested: 3x and higher on RTX 20 / 30 with that change, RTX 40 with the companion, any RTX 20 card.

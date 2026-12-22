@@ -118,24 +118,39 @@ pub fn game_family() -> Family {
     if let Some(f) = FAMILY.get() {
         return *f;
     }
-    let (instance, pd) = (coexist::instance(), fg::PHYS_DEV.load(std::sync::atomic::Ordering::SeqCst));
-    if instance == 0 || pd == 0 {
+    let pd = fg::PHYS_DEV.load(std::sync::atomic::Ordering::SeqCst);
+    if coexist::instance() == 0 || pd == 0 {
         return Family::Other;
     }
     *FAMILY.get_or_init(|| {
-        let f = sys_gipa(instance, c"vkGetPhysicalDeviceProperties".as_ptr());
-        if f == 0 {
-            return Family::Other;
-        }
-        type Props = unsafe extern "system" fn(usize, *mut u32);
-        // VkPhysicalDeviceProperties is 824 bytes: vendorID @8, deviceID @12
-        let mut p = [0u32; 512];
-        // SAFETY: the system loader's function for the game's live instance and physical device.
-        unsafe { std::mem::transmute::<usize, Props>(f)(pd, p.as_mut_ptr()) };
-        let family = match_device(cards(), p[2], p[3]);
-        log(&format!("GPU: the game uses vendor {:#x} device {:#06x} -> {family:?}", p[2], p[3]));
+        let Some((vendor, device)) = ids_of(pd) else { return Family::Other };
+        let family = match_device(cards(), vendor, device);
+        log(&format!("GPU: the game uses vendor {vendor:#x} device {device:#06x} -> {family:?}"));
         family
     })
+}
+
+/// PCI vendor and device id of a physical device of the game's instance.
+fn ids_of(pd: usize) -> Option<(u32, u32)> {
+    let instance = coexist::instance();
+    if instance == 0 || pd == 0 {
+        return None;
+    }
+    let f = sys_gipa(instance, c"vkGetPhysicalDeviceProperties".as_ptr());
+    if f == 0 {
+        return None;
+    }
+    type Props = unsafe extern "system" fn(usize, *mut u32);
+    // VkPhysicalDeviceProperties is 824 bytes: vendorID @8, deviceID @12
+    let mut p = [0u32; 512];
+    // SAFETY: the system loader's function for the game's live instance and its physical device.
+    unsafe { std::mem::transmute::<usize, Props>(f)(pd, p.as_mut_ptr()) };
+    Some((p[2], p[3]))
+}
+
+/// Family of any physical device of the game's instance (Other if unknown).
+pub fn family_of_device(pd: usize) -> Family {
+    ids_of(pd).map_or(Family::Other, |(vendor, device)| match_device(cards(), vendor, device))
 }
 
 pub fn selftest() -> bool {
