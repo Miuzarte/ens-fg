@@ -1,9 +1,18 @@
 # MFG-Unlocker integration
 
 DLSS Frame Generation (2x - 6x) on RTX 20 / 30 and 3x - 6x on RTX 40, through
-[MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) 1.8.1. Experimental and off by default: the
-player switches it on with *DLSS FG Unlocker (Experimental)* in the graphics menu
-(`mfg_unlocker=1`). It can only be loaded at start-up, so a change needs a restart.
+[MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) 1.8.1. Experimental.
+
+There are two settings:
+
+- `mfg_unlocker` (default 1): load the DLL at start-up on RTX 20 / 30 / 40. It has to be in place before
+  `slInit`, so it cannot be loaded later. 0 = never, and no menu row.
+- `dlss_fg_unlocker` (default 0): the menu row *DLSS FG Unlocker (Experimental)*. It only decides what
+  this mod offers and submits, so it works at once.
+
+With the row off, RTX 20 / 30 get no DLSS FG and RTX 40 at most 2x. The DLL is not idle then: it has no
+off switch. Its Streamline and NGX hooks are installed and pass calls through, and on RTX 40 NVIDIA's
+DLSS FG module is patched in memory when it loads, so the card's own 2x runs through it as well.
 
 ## Which cards
 
@@ -26,7 +35,7 @@ DLSS Preset Auto is K on RTX 20 / 30, with and without the companion.
 ```text
 enshrouded.exe -> vulkan-1.dll (this mod)
     1. load sl.interposer.dll
-    2. load MFGUnlocker.dll    (switch on, RTX 20 / 30 / 40 only)
+    2. load MFGUnlocker.dll    (mfg_unlocker=1, RTX 20 / 30 / 40 only)
     3. slInit
 ```
 
@@ -50,13 +59,14 @@ capability query. The mod therefore asks Streamline again every 300 frames up to
 
 | Case | Result |
 |---|---|
-| DLL missing | no menu switch, runs without it |
-| other version or SHA-256, or MFG-Unlocker already installed on its own | our copy is not loaded; the row says so |
+| DLL missing or `mfg_unlocker=0` | no menu row, runs without it |
+| the game's card cannot be identified | DLSS FG is not offered |
+| other version or SHA-256, or MFG-Unlocker already installed on its own | our copy is not loaded; the row is greyed out and says so |
 | load or status query fails | not used; Streamline runs as usual |
-| session ended within 15 s of start-up with it loaded (`mfg=1` in the crash guard file) | the switch is turned off |
-| game died while DLSS FG was being switched on (`ens-fg.unlocker-check` left behind) | the switch is turned off |
-| no generated frames within 10 s of focused play above 2x | limited to 2x for the session |
-| the same at 2x, RTX 20 / 30 | DLSS FG off for the session |
+| session ended within 15 s of start-up with it loaded (`mfg=1` in the crash guard file) | row off, not loaded until it is switched on again (`ens-fg.unlocker-crashed`) |
+| game died while DLSS FG was being switched on (`ens-fg.unlocker-check` left behind) | row off, not loaded until it is switched on again (`ens-fg.unlocker-crashed`) |
+| no generated frames within 10 s of focused play above 2x | limited to 2x until the next start or until the row is switched off and on |
+| the same at 2x, RTX 20 / 30 | DLSS FG off, likewise |
 
 The runtime check needs 10 game frames for which Streamline reports the expected number of
 presented frames. Time without focus does not count, because Streamline pauses DLSS FG then.

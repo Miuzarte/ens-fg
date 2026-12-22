@@ -102,7 +102,14 @@ fn match_device(cards: &[(u32, Family)], vendor: u32, device: u32) -> Family {
     if vendor != 0x10de {
         return Family::Other;
     }
-    cards.iter().find(|(d, _)| *d == device && device != 0).map(|(_, f)| *f).unwrap_or(Family::Other)
+    if let Some((_, f)) = cards.iter().find(|(d, _)| *d == device && device != 0) {
+        return *f;
+    }
+    // no id match: still certain when all NVIDIA cards are of one generation
+    match cards.split_first() {
+        Some(((_, f), rest)) if rest.iter().all(|(_, g)| g == f) => *f,
+        _ => Family::Other,
+    }
 }
 
 /// Family of the card the game created its Vulkan device on (Other until then).
@@ -155,7 +162,7 @@ pub fn selftest() -> bool {
         && !wants_unlocker(&[(1, Other)])
         && !wants_unlocker(&[]);
     let c = [(0x2204, Ampere), (0x2684, Ada)];
-    let device = match_device(&c, 0x10de, 0x2684) == Ada && match_device(&c, 0x1002, 0x2684) == Other && match_device(&c, 0x10de, 0x9999) == Other && match_device(&[(0, Ada)], 0x10de, 0) == Other;
+    let device = match_device(&c, 0x10de, 0x2684) == Ada && match_device(&c, 0x1002, 0x2684) == Other && match_device(&c, 0x10de, 0x9999) == Other && match_device(&[(0, Ada)], 0x10de, 0) == Ada && match_device(&[(0, Ada)], 0x1002, 0) == Other && match_device(&[], 0x10de, 1) == Other;
     let real = cards();
     log(&format!("SELFTEST gpu: families={families} load-rule={load} device-match={device}; this PC {real:?} -> companion wanted={}", wants_unlocker(real)));
     families && load && device

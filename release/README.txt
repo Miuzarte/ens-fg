@@ -103,20 +103,21 @@ UI flickers with frame generation on, try fg_hud_tags=0 in ens-fg.ini.
 RTX 20 / 30 / 40: DLSS FG Unlocker (experimental)
 -------------------------------------------------
 On these cards Settings > Graphics has one more row: "DLSS FG Unlocker (Experimental)". It is
-off by default. Set it to On and restart the game:
+off by default. Set it to On and more options appear, without a restart:
   RTX 20 / 30: "DLSS FG" appears under Frame Generation, 2x - 6x
   RTX 40:      3x - 6x appear under Frame Generation Mode (2x works without the unlocker)
 Higher modes cost more on older cards; start with 2x.
 
-It loads MFG-Unlocker 1.8.1 (by dashdogy), which is in the mod folder. It is never loaded while
-the row is Off, on other cards, or in a PC that also has an RTX 50.
+It uses MFG-Unlocker 1.8.1 (by dashdogy), which is in the mod folder. On RTX 20 / 30 / 40 it is
+loaded when the game starts, but unlocks nothing while the row is Off. On other cards, or in a
+PC that also has an RTX 50, it is never loaded. To never load it on your card either, set
+mfg_unlocker=0 in ens-fg.ini; the row is gone then.
 
   * The mod checks that generated frames really appear. If a mode above 2x shows none within 10
-    seconds of play, it goes back to 2x. If RTX 20 / 30 show none at 2x either, DLSS FG is off
-    until the next start (FSR FG stays available).
-  * If the game crashes at start-up or while DLSS FG switches on, the row is Off at the next
-    start. You can switch it on again.
-  * If you cannot reach the menu: set mfg_unlocker=0 in ens-fg.ini.
+    seconds of play, it goes back to 2x. If RTX 20 / 30 show none at 2x either, DLSS FG is
+    switched off (FSR FG stays available).
+  * If the game crashes at start-up or while DLSS FG switches on, the row is Off and the
+    unlocker is not loaded at the next start. To try again, set the row to On and restart.
   * Do not also install MFG-Unlocker yourself (as winmm.dll, version.dll, ...), and do not
     replace the MFGUnlocker.dll in the mod folder: only the copy from this zip is accepted. It
     is the official file with its own on-screen menu switched off.
@@ -131,7 +132,7 @@ comment above it. The menu and hotkeys write to it. Useful ones:
   enabled=0           the whole mod off (the game runs as without it)
   fsr=0               no FSR FG; the AMD DLLs are never loaded
   dlssg=0             no DLSS FG
-  mfg_unlocker=0      DLSS FG Unlocker off (RTX 20 / 30 / 40)
+  mfg_unlocker=0      never load the DLSS FG Unlocker (RTX 20 / 30 / 40)
   dlss_preset_menu=0  no DLSS Preset row; DLSS is left untouched
   fg_hud_tags=0       no separate HUD image for frame generation
   verbose=1           detailed logs for troubleshooting
@@ -140,7 +141,7 @@ comment above it. The menu and hotkeys write to it. Useful ones:
 Uninstall
 ---------
 Delete the folder Mods\EnshroudedFrameGen and vulkan-1.dll next to enshrouded.exe (and the
-folder MFG-Unlocker there, if you used the unlocker).
+folder MFG-Unlocker there, on RTX 20 / 30 / 40).
 With Kiln: remove the mod in the Kiln launcher.
 (Without the folder the leftover vulkan-1.dll only passes everything on to Windows'
 Vulkan loader and writes nothing.)
@@ -149,8 +150,8 @@ Vulkan loader and writes nothing.)
 Troubleshooting
 ---------------
   * Logs: Mods\EnshroudedFrameGen\ens-fg.log (the mod) and sl.log (NVIDIA Streamline);
-    with Kiln, in the mod's folder in Kiln's library. The unlocker
-    writes its own log into the folder MFG-Unlocker next to enshrouded.exe.
+    with Kiln, in the mod's folder in Kiln's library. On RTX 20 / 30 / 40 the
+    unlocker writes its own log into the folder MFG-Unlocker next to enshrouded.exe.
   * If anything the mod needs is missing or fails to start, it turns itself off and the
     game runs as without it.
   * Crash guard: if two sessions in a row ended within 15 seconds of the game starting its

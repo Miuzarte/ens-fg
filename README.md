@@ -37,7 +37,7 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 | DLSS Preset | any GeForce RTX card with DLSS or DLAA selected in the game |
 
 The unlocker is the switch *DLSS FG Unlocker (Experimental)* in the graphics menu. It is only shown
-on RTX 20 / 30 / 40, is off by default and needs a restart.
+on RTX 20 / 30 / 40, is off by default and works without a restart.
 
 Developed and tested on a GeForce RTX 5080. An earlier version of the unlocker integration was tested
 on an RTX 3060 Ti at 2x; RTX 20, RTX 40 and higher modes are untested. Supports Enshrouded Steam builds 27234833 and
@@ -54,7 +54,7 @@ point, so DLSS Frame Generation can hook the swap chain. Streamline's own Vulkan
 recognised by their return address and go straight to the real loader. The FidelityFX DLLs
 import the proxy's forwarded exports, which also lead to the real loader.
 
-With the unlocker switched on (RTX 20 / 30 / 40 only) the proxy also loads `MFGUnlocker.dll` between the interposer and `slInit`,
+On RTX 20 / 30 / 40 (unless `mfg_unlocker=0`) the proxy also loads `MFGUnlocker.dll` between the interposer and `slInit`,
 so its Streamline and NGX hooks are in place from the start. `src/gpu.rs` asks NVAPI for the card
 generation first; with an RTX 50 (or newer) in the PC, or without an RTX 20 / 30 / 40, the DLL is
 never loaded. Details: [docs/MFG-UNLOCKER.md](docs/MFG-UNLOCKER.md).

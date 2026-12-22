@@ -348,7 +348,7 @@ fn draw_fg_rows(aa: usize) {
         entries.push((2, b"FSR FG"));
     }
     let unlocker = crate::mfg::toggle();
-    let only_2x = fg::CAP_MAX_MULT.load(Relaxed) <= 2;
+    let only_2x = fg::max_mult() <= 2;
     let desc = match (dlss, fsr) {
         (true, true) if only_2x => FG_DESC_BOTH_2X,
         (true, true) => FG_DESC_BOTH,
@@ -366,11 +366,11 @@ fn draw_fg_rows(aa: usize) {
         }
     }
     if MENU_LOGGED.fetch_add(1, Relaxed) == 0 {
-        log(&format!("MENU: Frame Generation row drawn (DLSS FG={dlss} up to {}x, FSR FG={fsr}, current {cur})", fg::CAP_MAX_MULT.load(Relaxed)));
+        log(&format!("MENU: Frame Generation row drawn (DLSS FG={dlss} up to {}x, FSR FG={fsr}, current {cur})", fg::max_mult()));
     }
     if fg::effective_backend() == 1 {
         const NAMES: [&[u8]; 5] = [b"2x", b"3x", b"4x", b"5x", b"6x"];
-        let max = fg::CAP_MAX_MULT.load(Relaxed).clamp(2, 6);
+        let max = fg::max_mult().clamp(2, 6);
         let modes: Vec<(u32, &'static [u8])> = (2..=max).map(|m| (m, NAMES[m as usize - 2])).collect();
         let cur = fg::dlss_mult().min(max);
         if let Some(v) = draw_list(leaked_list(&MODE_LIST), aa, &modes, b"Frame Generation Mode", MODE_DESC, true, cur) {
@@ -380,11 +380,11 @@ fn draw_fg_rows(aa: usize) {
             }
         }
     }
-    // RTX 20 / 30 / 40 only: load MFG-Unlocker from the next start on
+    // RTX 20 / 30 / 40 only: offer what MFG-Unlocker makes possible
     if let Some(u) = unlocker {
         let cur = u.on as u32;
-        if let Some(v) = draw_list(leaked_list(&UNLOCK_LIST), aa, &[(0, b"Off"), (1, b"On")], b"DLSS FG Unlocker (Experimental)", u.desc, true, cur) {
-            if v != cur {
+        if let Some(v) = draw_list(leaked_list(&UNLOCK_LIST), aa, &[(0, b"Off"), (1, b"On")], b"DLSS FG Unlocker (Experimental)", u.desc, u.usable, cur) {
+            if v != cur && u.usable {
                 crate::mfg::set_toggle(v == 1);
             }
         }

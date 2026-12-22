@@ -1,6 +1,10 @@
-//! Optional MFG-Unlocker companion (experimental, off by default): DLSS Frame Generation up to 6x
-//! on RTX 20 / 30, 3x - 6x on RTX 40. Switched on by the player in the graphics menu
-//! (`mfg_unlocker` in the ini); it can only be loaded at start-up, so a change needs a restart.
+//! Optional MFG-Unlocker companion (experimental): DLSS Frame Generation up to 6x on RTX 20 / 30,
+//! 3x - 6x on RTX 40.
+//!
+//! It can only be loaded at start-up, so on these cards it always is (`mfg_unlocker=0` in the ini
+//! prevents that). What it unlocks is offered only while the player's menu switch is on
+//! (`dlss_fg_unlocker`, off by default): the DLL itself follows the options this mod submits, so the
+//! switch works at once. While it is off, RTX 20 / 30 never get DLSS FG and RTX 40 at most 2x.
 //!
 //! MFG-Unlocker is an in-process set of Streamline and NGX hooks. It must be loaded after
 //! `sl.interposer.dll` and before `slInit` so its hooks cover the whole start-up. This mod stays
@@ -149,24 +153,38 @@ fn route() -> Option<Family> {
     Some(crate::gpu::game_family()).filter(|f| matches!(f, Family::Turing | Family::Ampere | Family::Ada))
 }
 
-/// Highest multiplier to offer, from the one Streamline reports.
-pub fn limit(reported: u32) -> u32 {
-    limit_for(route(), reported, LOWERED_MAX.load(Relaxed))
+/// Loaded, but the game's card could not be told apart: DLSS FG stays off instead of being unlocked.
+fn unidentified() -> bool {
+    active() && crate::gpu::game_family() == Family::Other
 }
-fn limit_for(route: Option<Family>, reported: u32, lowered: u32) -> u32 {
+
+/// Highest multiplier to offer now, from the one Streamline reports.
+pub fn limit(reported: u32) -> u32 {
+    if unidentified() {
+        return reported.min(2);
+    }
+    limit_for(route(), SWITCH.load(Relaxed), reported, LOWERED_MAX.load(Relaxed))
+}
+fn limit_for(route: Option<Family>, on: bool, reported: u32, lowered: u32) -> u32 {
     match route {
+        None => reported,
+        Some(_) if !on => reported.min(2),
         Some(_) if lowered != 0 => reported.min(lowered),
-        _ => reported,
+        Some(_) => reported,
     }
 }
 /// The companion raises the maximum while NGX starts, which may be after the first query.
 pub fn may_raise_limit() -> bool {
-    route().is_some() && LOWERED_MAX.load(Relaxed) == 0
+    route().is_some()
 }
 
-/// RTX 20 / 30: no generated frames were seen; DLSS FG stays off for this session.
-pub fn runtime_blocked() -> bool {
-    RUNTIME_BLOCKED.load(Acquire)
+/// RTX 20 / 30: DLSS FG exists only through the companion, so not while the switch is off or after a
+/// check that saw no generated frames.
+pub fn locked() -> bool {
+    unidentified() || locked_for(route(), SWITCH.load(Relaxed), RUNTIME_BLOCKED.load(Acquire))
+}
+fn locked_for(route: Option<Family>, on: bool, blocked: bool) -> bool {
+    matches!(route, Some(Family::Turing | Family::Ampere)) && (!on || blocked)
 }
 
 /// Will `prepare` load the DLL? (asked first, so the crash guard covers the load itself)
@@ -177,63 +195,86 @@ pub fn will_load(fg: &Path, enabled: bool) -> bool {
 /// What the menu shows for the unlocker's switch.
 pub struct Toggle {
     pub on: bool,
+    /// false: greyed out
+    pub usable: bool,
     pub desc: &'static [u8],
 }
-/// The switch as saved in the ini (it may differ from what this session started with).
+/// The player's menu switch (`dlss_fg_unlocker`).
 static SWITCH: AtomicBool = AtomicBool::new(false);
-/// The switch when this session started.
-static STARTED_WITH: AtomicBool = AtomicBool::new(false);
+/// `mfg_unlocker` in the ini: the companion may be loaded at all.
+static MAY_LOAD: AtomicBool = AtomicBool::new(false);
+/// Not loaded in this session because the game crashed with it before.
+static HELD_BACK: AtomicBool = AtomicBool::new(false);
 
 macro_rules! desc {
     ($what:literal, $state:literal) => {
-        concat!("EXPERIMENTAL, may cause crashes or visual glitches. ", $what, "\n", $state).as_bytes()
+        concat!("EXPERIMENTAL, may cause crashes or visual glitches. ", $what, $state).as_bytes()
     };
 }
 macro_rules! descs {
     ($what:literal) => {
         [
-            desc!($what, "A change takes effect after restarting the game."),
-            desc!($what, "Restart the game to apply this change."),
-            desc!($what, "It could not be loaded in this session (see ens-fg.log)."),
-            desc!($what, "No generated frames appeared, so DLSS FG is off until the next start."),
+            desc!($what, ""),
+            desc!($what, "\nIt was not loaded, because the game crashed with it. To try again, switch it on and restart the game."),
+            desc!($what, "\nRestart the game to load it again."),
+            desc!($what, "\nIt could not be loaded (see ens-fg.log)."),
+            desc!($what, "\nNo generated frames appeared, so DLSS FG was switched off. To try again, switch this off and on."),
         ]
     };
 }
-const DESC_2030: [&[u8]; 4] = descs!("Unlocks NVIDIA DLSS Frame Generation, 2x to 6x, on GeForce RTX 20 and 30 cards.");
-const DESC_40: [&[u8]; 4] = descs!("Unlocks 3x to 6x NVIDIA DLSS Frame Generation on GeForce RTX 40 cards.");
+const DESC_2030: [&[u8]; 5] = descs!("Unlocks NVIDIA DLSS Frame Generation, 2x to 6x, on GeForce RTX 20 and 30 cards.");
+const DESC_40: [&[u8]; 5] = descs!("Unlocks 3x to 6x NVIDIA DLSS Frame Generation on GeForce RTX 40 cards.");
 
-/// The menu row, or None where it must not appear: the game runs on an RTX 20 / 30 / 40, no RTX 50
-/// is in the PC and the companion is in the mod folder.
+/// The menu row, or None where it must not appear: only when the game runs on an RTX 20 / 30 / 40, no
+/// RTX 50 is in the PC, the companion is in the mod folder and the ini allows it.
 pub fn toggle() -> Option<Toggle> {
     static PRESENT: OnceLock<bool> = OnceLock::new();
-    if !crate::gpu::unlocker_wanted() || !*PRESENT.get_or_init(|| dirs().1.join("MFGUnlocker.dll").is_file()) {
+    if !MAY_LOAD.load(Relaxed) || !crate::gpu::unlocker_wanted() || !*PRESENT.get_or_init(|| dirs().1.join("MFGUnlocker.dll").is_file()) {
         return None;
     }
-    let on = SWITCH.load(Relaxed);
-    toggle_for(crate::gpu::game_family(), on, STARTED_WITH.load(Relaxed), active(), runtime_blocked())
+    toggle_for(crate::gpu::game_family(), SWITCH.load(Relaxed), HELD_BACK.load(Relaxed), active(), RUNTIME_BLOCKED.load(Acquire))
 }
-fn toggle_for(family: Family, on: bool, started_with: bool, active: bool, blocked: bool) -> Option<Toggle> {
+fn toggle_for(family: Family, on: bool, held_back: bool, active: bool, blocked: bool) -> Option<Toggle> {
     let texts = match family {
         Family::Turing | Family::Ampere => &DESC_2030,
         Family::Ada => &DESC_40,
         Family::Other | Family::Native => return None,
     };
-    let state = if on != started_with {
-        1
-    } else if on && !active {
-        2
-    } else if on && blocked {
-        3
-    } else {
-        0
+    let state = match (held_back, on) {
+        (true, false) => 1,
+        (true, true) => 2,
+        _ if !active => 3,
+        (false, true) if blocked => 4,
+        _ => 0,
     };
-    Some(Toggle { on, desc: texts[state] })
+    Some(Toggle { on: on && state != 3, usable: state != 3, desc: texts[state] })
 }
-/// The player changed the switch: saved now, used from the next start.
+/// The player changed the switch: used at once (after a crash with the companion: from the next start).
 pub fn set_toggle(on: bool) {
+    // a new try after a failed check
+    RUNTIME_BLOCKED.store(false, SeqCst);
+    LOWERED_MAX.store(0, SeqCst);
+    VERIFIED.store(0, SeqCst);
     SWITCH.store(on, SeqCst);
-    fg::set_ini("mfg_unlocker", if on { "1" } else { "0" }, crate::ini_comment("mfg_unlocker"));
-    log(&format!("MENU: DLSS FG Unlocker -> {} (from the next start)", if on { "On" } else { "Off" }));
+    save_switch(on);
+    if HELD_BACK.load(Relaxed) {
+        hold_back(!on);
+    }
+    log(&format!("MENU: DLSS FG Unlocker -> {}", if on { "On" } else { "Off" }));
+}
+fn save_switch(on: bool) {
+    fg::set_ini("dlss_fg_unlocker", if on { "1" } else { "0" }, crate::ini_comment("dlss_fg_unlocker"));
+}
+/// While this file exists the companion is not loaded.
+fn crashed_note() -> PathBuf {
+    dirs().1.join("ens-fg.unlocker-crashed")
+}
+fn hold_back(on: bool) {
+    let _ = if on {
+        std::fs::write(crashed_note(), "The game ended early with MFG-Unlocker loaded. It is not loaded until \"DLSS FG Unlocker\" is switched on in the graphics menu (or this file is deleted).\r\n")
+    } else {
+        std::fs::remove_file(crashed_note())
+    };
 }
 
 /// Exists while DLSS FG is being switched on with the companion loaded. Still there at the next
@@ -258,21 +299,28 @@ pub fn unmark() {
     mark(false);
 }
 
-/// Start-up: the switch from the ini. After a session that crashed with the companion loaded it is
-/// turned off, in the ini as well; the player can turn it on again in the menu.
-pub fn start(switch: bool, crashed_with_it: bool) -> bool {
+/// Start-up, with both ini settings: may the companion be loaded now? After a session that crashed with
+/// it, the menu switch goes off and it is not loaded until the player switches it on again.
+pub fn start(may_load: bool, switch: bool, crashed_with_it: bool) -> bool {
     let died_switching_on = marker().is_file();
     if died_switching_on {
         let _ = std::fs::remove_file(marker());
     }
-    let on = switch && !crashed_with_it && !died_switching_on;
-    if switch && !on {
-        log("CRASH GUARD: the last session ended early with MFG-Unlocker loaded -> \"DLSS FG Unlocker\" is switched off (it can be switched on again in the graphics menu)");
-        fg::set_ini("mfg_unlocker", "0", crate::ini_comment("mfg_unlocker"));
+    MAY_LOAD.store(may_load, SeqCst);
+    let crashed = may_load && (crashed_with_it || died_switching_on);
+    if crashed {
+        hold_back(true);
+        if switch {
+            save_switch(false);
+        }
     }
-    SWITCH.store(on, SeqCst);
-    STARTED_WITH.store(on, SeqCst);
-    on
+    let held_back = may_load && (crashed || crashed_note().is_file());
+    if held_back {
+        log("CRASH GUARD: the game ended early with MFG-Unlocker loaded -> not loaded until \"DLSS FG Unlocker\" is switched on in the graphics menu");
+    }
+    SWITCH.store(switch && !crashed, SeqCst);
+    HELD_BACK.store(held_back, SeqCst);
+    may_load && !held_back
 }
 
 /// MFG-Unlocker installed on its own (as winmm.dll, version.dll, ...) already runs in this process:
@@ -297,7 +345,7 @@ fn other_copy_running() -> bool {
 pub fn prepare(fg: &Path, enabled: bool) -> bool {
     if !enabled {
         STATE.store(STATE_DISABLED, Release);
-        log("MFG: companion not used (\"DLSS FG Unlocker\" is off, or dlssg=0)");
+        log("MFG: companion not used (mfg_unlocker=0, dlssg=0 or the crash guard)");
         return false;
     }
     if !crate::gpu::unlocker_wanted() {
@@ -499,27 +547,31 @@ fn on_timeout(route: Option<Family>, expected: u32) -> Check {
 
 pub fn selftest() -> bool {
     use Family::*;
-    // the only cards the companion may change anything for
-    let limits = limit_for(None, 6, 0) == 6
-        && limit_for(None, 6, 2) == 6
-        && limit_for(Some(Turing), 6, 0) == 6
-        && limit_for(Some(Ampere), 6, 0) == 6
-        && limit_for(Some(Ampere), 6, 2) == 2
-        && limit_for(Some(Ada), 6, 0) == 6
-        && limit_for(Some(Ada), 2, 0) == 2
-        && limit_for(Some(Ada), 6, 2) == 2;
+    // the only cards the companion may change anything for, and only with the switch on
+    let limits = limit_for(None, false, 6, 0) == 6
+        && limit_for(None, true, 6, 2) == 6
+        && limit_for(Some(Turing), true, 6, 0) == 6
+        && limit_for(Some(Ampere), true, 6, 2) == 2
+        && limit_for(Some(Ada), true, 6, 0) == 6
+        && limit_for(Some(Ada), true, 2, 0) == 2
+        && limit_for(Some(Ada), false, 6, 0) == 2
+        && !locked_for(None, false, true)
+        && !locked_for(Some(Ada), false, false)
+        && locked_for(Some(Ampere), false, false)
+        && locked_for(Some(Turing), true, true)
+        && !locked_for(Some(Ampere), true, false);
     let timeouts = on_timeout(Some(Ada), 4) == Check::Lower(2) && on_timeout(Some(Ada), 2) == Check::Wait && on_timeout(Some(Ampere), 6) == Check::Lower(2) && on_timeout(Some(Ampere), 2) == Check::Off && on_timeout(Some(Turing), 2) == Check::Off && on_timeout(None, 6) == Check::Wait;
     let version = supported_version(Some((1, 8, 1, 72))) && !supported_version(Some((1, 7, 3, 5))) && !supported_version(None);
-    // the menu row: only on RTX 20 / 30 / 40, and it says when a restart is needed
-    let text = |f, on, start, act, bl| toggle_for(f, on, start, act, bl).map(|t| t.desc);
-    let menu = text(Native, true, true, true, false).is_none()
-        && text(Other, false, false, false, false).is_none()
-        && text(Ampere, false, false, false, false) == Some(DESC_2030[0])
-        && text(Turing, true, false, false, false) == Some(DESC_2030[1])
-        && text(Ada, false, true, true, false) == Some(DESC_40[1])
-        && text(Ada, true, true, false, false) == Some(DESC_40[2])
-        && text(Ampere, true, true, true, true) == Some(DESC_2030[3])
-        && text(Ada, true, true, true, false) == Some(DESC_40[0]);
+    // the menu row: only on RTX 20 / 30 / 40, with the matching text
+    let row = |f, on, held, act, bl| toggle_for(f, on, held, act, bl).map(|t| (t.on, t.usable, t.desc));
+    let menu = row(Native, true, false, true, false).is_none()
+        && row(Other, false, false, false, false).is_none()
+        && row(Ampere, false, false, true, false) == Some((false, true, DESC_2030[0]))
+        && row(Ada, true, false, true, false) == Some((true, true, DESC_40[0]))
+        && row(Ada, false, true, false, false) == Some((false, true, DESC_40[1]))
+        && row(Turing, true, true, false, false) == Some((true, true, DESC_2030[2]))
+        && row(Ampere, true, false, false, false) == Some((false, false, DESC_2030[3]))
+        && row(Ampere, true, false, true, true) == Some((true, true, DESC_2030[4]));
     // never mapped where gpu.rs says no
     let gate = crate::gpu::unlocker_wanted() || !active();
     log(&format!("SELFTEST mfg: limits={limits} timeouts={timeouts} version={version} menu={menu} gate={gate}; companion: {}", status()));

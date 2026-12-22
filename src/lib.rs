@@ -263,12 +263,13 @@ struct Cfg {
     enabled: bool,
     dlssg: bool,
     mfg_unlocker: bool,
+    dlss_fg_unlocker: bool,
     verbose: bool,
     ignore_crash_guard: bool,
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 17] = [
+const INI_KEYS: [(&str, &str, &str); 18] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
     ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
@@ -280,7 +281,8 @@ const INI_KEYS: [(&str, &str, &str); 17] = [
     ("dlss_preset", "0", "# DLSS preset: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
     ("dlss_preset_menu", "1", "# dlss_preset_menu=0 hides the DLSS Preset row and leaves DLSS completely untouched"),
     ("dlssg", "1", "# dlssg=0 does not load DLSS Frame Generation at all"),
-    ("mfg_unlocker", "0", "# mfg_unlocker=1: EXPERIMENTAL DLSS FG Unlocker (MFG-Unlocker): DLSS FG on RTX 20 / 30, 3x - 6x on RTX 40; no effect on other cards (set by the graphics menu, needs a restart)"),
+    ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (only ever loaded on RTX 20 / 30 / 40) and hides its menu switch"),
+    ("dlss_fg_unlocker", "0", "# EXPERIMENTAL DLSS FG Unlocker: 1 = offer DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40; needs mfg_unlocker=1 (set by the graphics menu)"),
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
     ("fg_tag_copy", "0", "# advanced: fg_tag_copy=1 lets Streamline copy depth/motion vectors right away"),
@@ -332,7 +334,8 @@ fn read_cfg(fg: &Path) -> Cfg {
     Cfg {
         enabled: get("enabled", true),
         dlssg: get("dlssg", true),
-        mfg_unlocker: get("mfg_unlocker", false),
+        mfg_unlocker: get("mfg_unlocker", true),
+        dlss_fg_unlocker: get("dlss_fg_unlocker", false),
         verbose: get("verbose", false),
         ignore_crash_guard: get("ignore_crash_guard", false),
     }
@@ -580,9 +583,9 @@ fn state() -> &'static State {
                     return State { sl_gipa: 0, sl_gdpa: 0 };
                 }
             }
-            // a session that ended early with MFG-Unlocker loaded switches it off, so Streamline
+            // after a session that ended early with MFG-Unlocker it is not loaded, so Streamline
             // (FSR FG, RTX 40's own 2x) is not given up because of it
-            cfg.mfg_unlocker = mfg::start(cfg.mfg_unlocker, unclean == 1 && guard_had_mfg(&sentinel));
+            cfg.mfg_unlocker = mfg::start(cfg.mfg_unlocker, cfg.dlss_fg_unlocker, unclean == 1 && guard_had_mfg(&sentinel));
             let with_mfg = mfg::will_load(fg, cfg.dlssg && cfg.mfg_unlocker);
             let guard = format!("Streamline active; removed 15 s after the game created its Vulkan device\r\nunclean={unclean}\r\nmfg={}\r\n", with_mfg as u32);
             if with_mfg {
